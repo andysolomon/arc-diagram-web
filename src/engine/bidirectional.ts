@@ -94,7 +94,8 @@ const ARC_FOCAL_MSG_RE = /^(\s*)%%\s*@arc\s+focal-message\s*:\s*(.+)$/;
  */
 export const indexMermaidSequence = (source: string): SequenceSourceIndex => {
   const lines = source.split(/\r?\n/);
-  const actorMap = new Map<string, { line: number; annotationLine?: number }>();
+  const actorMap = new Map<string, { line: number; annotationLine?: number | undefined }>();
+  const annotationLines = new Map<string, number>();
   const actorOrder: Array<string> = [];
   const messages: Array<IndexedMessageLine> = [];
   const notes: Array<IndexedNoteLine> = [];
@@ -111,7 +112,7 @@ export const indexMermaidSequence = (source: string): SequenceSourceIndex => {
 
   const ensureActor = (id: string, line: number) => {
     if (!actorMap.has(id)) {
-      actorMap.set(id, { line });
+      actorMap.set(id, { line, annotationLine: annotationLines.get(id) });
       actorOrder.push(id);
     }
   };
@@ -125,12 +126,10 @@ export const indexMermaidSequence = (source: string): SequenceSourceIndex => {
     const arcActor = ARC_ACTOR_RE.exec(raw);
     if (arcActor !== null && arcActor[2] !== undefined) {
       const id = arcActor[2];
+      annotationLines.set(id, lineNo);
       const existing = actorMap.get(id);
       if (existing !== undefined) {
         existing.annotationLine = lineNo;
-      } else {
-        actorMap.set(id, { line: lineNo, annotationLine: lineNo });
-        actorOrder.push(id);
       }
       continue;
     }
@@ -156,7 +155,7 @@ export const indexMermaidSequence = (source: string): SequenceSourceIndex => {
       if (existing !== undefined) {
         existing.line = lineNo;
       } else {
-        actorMap.set(id, { line: lineNo });
+        actorMap.set(id, { line: lineNo, annotationLine: annotationLines.get(id) });
         actorOrder.push(id);
       }
       continue;
@@ -577,7 +576,7 @@ export const moveActorToIndex = (
 };
 
 /**
- * Deletes a message line from the Mermaid source.
+ * Deletes a message line from the Mermaid source and sanitizes any orphaned activations.
  */
 export const deleteMessage = (source: string, messageIndex: number): string => {
   const idx = indexMermaidSequence(source);
@@ -585,7 +584,7 @@ export const deleteMessage = (source: string, messageIndex: number): string => {
   if (target === undefined) return source;
   const next = [...idx.lines];
   next.splice(target.line - 1, 1);
-  return next.join("\n");
+  return sanitizeActivations(next).join("\n");
 };
 
 /**
@@ -765,20 +764,36 @@ export const reorderActor = (source: string, actorId: string, direction: -1 | 1)
 };
 
 /**
- * Deletes an actor declaration, its `@arc actor` line, and any messages referencing it.
+ * Deletes an actor declaration, its `@arc actor` line, any messages referencing it,
+ * any notes solely attached to it, and sanitizes orphaned activations.
  */
 export const deleteActor = (source: string, actorId: string): string => {
   const lines = source.split(/\r?\n/);
-  const filtered = lines.filter((raw) => {
+  const filtered: Array<string> = [];
+  for (const raw of lines) {
     const part = PARTICIPANT_RE.exec(raw);
-    if (part !== null && part[3] === actorId) return false;
+    if (part !== null && part[3] === actorId) continue;
     const arc = ARC_ACTOR_RE.exec(raw);
-    if (arc !== null && arc[2] === actorId) return false;
+    if (arc !== null && arc[2] === actorId) continue;
     const msg = MESSAGE_RE.exec(raw);
-    if (msg !== null && (msg[2] === actorId || msg[5] === actorId)) return false;
-    return true;
-  });
-  return filtered.join("\n");
+    if (msg !== null && (msg[2] === actorId || msg[5] === actorId)) continue;
+    const note = NOTE_RE.exec(raw);
+    if (note !== null && note[3] !== undefined) {
+      const ids = note[3]
+        .split(",")
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0 && s !== actorId);
+      if (ids.length === 0) continue;
+      if (ids.length !== note[3].split(",").length) {
+        filtered.push(`${note[1] ?? ""}Note ${note[2] ?? "over"} ${ids.join(",")}: ${note[4] ?? ""}`);
+        continue;
+      }
+    }
+    const actStmt = /^\s*(?:activate|deactivate)\s+([A-Za-z0-9_.-]+)\s*$/i.exec(raw);
+    if (actStmt !== null && actStmt[1] === actorId) continue;
+    filtered.push(raw);
+  }
+  return sanitizeActivations(filtered).join("\n");
 };
 
 /**
@@ -1069,26 +1084,167 @@ export const unwrapBox = (source: string, boxIndex: number): string => {
 };
 
 export interface BoxBoundsInput {
-  readonly x: number;
-  readonly y: number;
-  readonly width: number;
-  readonly height: number;
+  readonly x?: number | undefined;
+  readonly y?: number | undefined;
+  readonly width?: number | undefined;
+  readonly height?: number | undefined;
 }
 
 /**
- * Sets or updates custom bounds for a Mermaid `box` via a valid `%% @arc box <idx> x=... y=... w=... h=...` comment.
+ * Updates which participants belong inside a Mermaid `box ... end` block so the Mermaid source
+ * stays 100% in sync when a user stretches or shrinks a box horizontally across lifelines.
+ * Preserves column ordering, `participant`/`actor`/`database`/`queue` kinds, `as` labels, and other boxes.
+ */
+export const setBoxParticipants = (
+  source: string,
+  boxIndex: number,
+  memberIds: ReadonlyArray<string>,
+): string => {
+  const idx = indexMermaidSequence(source);
+  const targetBox = idx.boxes.find((b) => b.boxIndex === boxIndex);
+  if (targetBox === undefined || targetBox.endLine <= targetBox.startLine) return source;
+
+  // Map every actor to its column index, declaration line index (0-based), and owning box (if any)
+  const colIndexById = new Map<string, number>();
+  idx.actors.forEach((a, i) => colIndexById.set(a.id, i));
+
+  const declLineIdxById = new Map<string, number>();
+  const declTextById = new Map<string, string>();
+  for (let i = 0; i < idx.lines.length; i++) {
+    const m = PARTICIPANT_RE.exec(idx.lines[i] ?? "");
+    if (m !== null && m[3] !== undefined) {
+      declLineIdxById.set(m[3], i);
+      declTextById.set(m[3], (idx.lines[i] ?? "").trim());
+    }
+  }
+
+  // Actors owned by OTHER boxes cannot be stolen by this box
+  const otherBoxActorIds = new Set<string>();
+  const currentTargetBoxActorIds = new Set<string>();
+  for (const b of idx.boxes) {
+    for (let li = b.startLine; li < b.endLine - 1; li++) {
+      const m = PARTICIPANT_RE.exec(idx.lines[li] ?? "");
+      if (m !== null && m[3] !== undefined) {
+        if (b.boxIndex === boxIndex) {
+          currentTargetBoxActorIds.add(m[3]);
+        } else {
+          otherBoxActorIds.add(m[3]);
+        }
+      }
+    }
+  }
+
+  // Filter requested members to valid actors not in other boxes, sorted by column order
+  const validCols = memberIds
+    .filter((id) => colIndexById.has(id) && !otherBoxActorIds.has(id))
+    .map((id) => colIndexById.get(id)!)
+    .sort((a, b) => a - b);
+
+  if (validCols.length === 0) return source;
+
+  const spanStart = validCols[0]!;
+  const spanEnd = validCols[validCols.length - 1]!;
+
+  // Mermaid `box` must wrap a contiguous span of participants without swallowing another box's actors.
+  // If another box sits strictly between spanStart and spanEnd, trim to the contiguous segment
+  // that overlaps currentTargetBoxActorIds (or starts from spanStart).
+  const desiredIds: Array<string> = [];
+  for (let c = spanStart; c <= spanEnd; c++) {
+    const id = idx.actors[c]!.id;
+    if (otherBoxActorIds.has(id)) {
+      // Stop expanding across another box boundary
+      if (desiredIds.some((d) => currentTargetBoxActorIds.has(d))) break;
+      desiredIds.length = 0;
+      continue;
+    }
+    desiredIds.push(id);
+  }
+  if (desiredIds.length === 0) return source;
+
+  // Check if membership is already identical
+  const currentOrdered = idx.actors
+    .map((a) => a.id)
+    .filter((id) => currentTargetBoxActorIds.has(id));
+  if (
+    currentOrdered.length === desiredIds.length &&
+    currentOrdered.every((id, i) => id === desiredIds[i])
+  ) {
+    return source;
+  }
+
+  const desiredSet = new Set(desiredIds);
+  const firstDesiredCol = colIndexById.get(desiredIds[0]!)!;
+  const lastDesiredCol = colIndexById.get(desiredIds[desiredIds.length - 1]!)!;
+
+  // Actors leaving the box to the left or right (keep original order)
+  const leavingLeft: Array<string> = [];
+  const leavingRight: Array<string> = [];
+  for (const id of currentOrdered) {
+    if (desiredSet.has(id)) continue;
+    const col = colIndexById.get(id)!;
+    if (col < firstDesiredCol) {
+      leavingLeft.push(id);
+    } else if (col > lastDesiredCol) {
+      leavingRight.push(id);
+    }
+  }
+
+  // Lines outside targetBox that belong to actors moving INTO targetBox will be removed from outside
+  const removeOutsideLineIndices = new Set<number>();
+  for (const id of desiredIds) {
+    if (currentTargetBoxActorIds.has(id)) continue;
+    const li = declLineIdxById.get(id);
+    if (li !== undefined && (li < targetBox.startLine - 1 || li > targetBox.endLine - 1)) {
+      removeOutsideLineIndices.add(li);
+    }
+  }
+
+  const outerIndent = targetBox.indent;
+  const innerIndent = `${outerIndent}  `;
+  const declFor = (id: string) => declTextById.get(id) ?? `participant ${id}`;
+
+  const replacementLines: Array<string> = [
+    ...leavingLeft.map((id) => `${outerIndent}${declFor(id)}`),
+    idx.lines[targetBox.startLine - 1]!,
+    ...desiredIds.map((id) => `${innerIndent}${declFor(id)}`),
+    idx.lines[targetBox.endLine - 1]!,
+    ...leavingRight.map((id) => `${outerIndent}${declFor(id)}`),
+  ];
+
+  const out: Array<string> = [];
+  for (let i = 0; i < idx.lines.length; i++) {
+    if (i === targetBox.startLine - 1) {
+      out.push(...replacementLines);
+      i = targetBox.endLine - 1;
+      continue;
+    }
+    if (removeOutsideLineIndices.has(i)) {
+      continue;
+    }
+    out.push(idx.lines[i]!);
+  }
+
+  return out.join("\n");
+};
+
+/**
+ * Sets or updates custom bounds for a Mermaid `box` via a valid `%% @arc box <idx> ...` comment.
+ * Only writes defined axes (so vertical-only `y=... h=...` keeps horizontal auto-fit synced to Mermaid).
  */
 export const setBoxBounds = (
   source: string,
   boxIndex: number,
   bounds: BoxBoundsInput,
 ): string => {
+  const parts: Array<string> = [];
+  if (bounds.x !== undefined) parts.push(`x=${Math.max(8, Math.round(bounds.x))}`);
+  if (bounds.y !== undefined) parts.push(`y=${Math.max(8, Math.round(bounds.y))}`);
+  if (bounds.width !== undefined) parts.push(`w=${Math.max(80, Math.round(bounds.width))}`);
+  if (bounds.height !== undefined) parts.push(`h=${Math.max(48, Math.round(bounds.height))}`);
+  if (parts.length === 0) return clearBoxBounds(source, boxIndex);
+
   const lines = source.split(/\r?\n/);
-  const x = Math.max(8, Math.round(bounds.x));
-  const y = Math.max(8, Math.round(bounds.y));
-  const w = Math.max(80, Math.round(bounds.width));
-  const h = Math.max(48, Math.round(bounds.height));
-  const lineText = `  %% @arc box ${boxIndex} x=${x} y=${y} w=${w} h=${h}`;
+  const lineText = `  %% @arc box ${boxIndex} ${parts.join(" ")}`;
   const exactRe = new RegExp(`^\\s*%%\\s*@arc\\s+box\\s+${boxIndex}\\s+`, "i");
 
   for (let i = 0; i < lines.length; i++) {

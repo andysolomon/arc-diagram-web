@@ -30,6 +30,7 @@ import {
   SEQUENCE_ARROW_OPS,
   setActorRole,
   setBoxBounds,
+  setBoxParticipants,
   setFragmentOperator,
   setMessageArrow,
   toggleFocalMessage,
@@ -834,6 +835,7 @@ const ActiveDragSchema = Schema.Union([
     y: Schema.Number,
     width: Schema.Number,
     height: Schema.Number,
+    memberIds: Schema.Array(Schema.String),
   }),
 ]);
 
@@ -1949,7 +1951,8 @@ export const ArcDiagramApp = Html.component({
 
     DragBoxResizeMoved: ($, { boxIndex, handle, svgX, svgY }) => {
       if (latestRenderedDiagram?.kind !== "sequence") return $.model;
-      const box = latestRenderedDiagram.layout.boxes[boxIndex];
+      const layout = latestRenderedDiagram.layout;
+      const box = layout.boxes[boxIndex];
       if (box === undefined) return $.model;
 
       const minW = 80;
@@ -1972,6 +1975,41 @@ export const ArcDiagramApp = Html.component({
         bottom = Math.max(top + minH, svgY);
       }
 
+      // Compute which actors' lifelines are covered by [left, right] so Mermaid `box ... end` stays in sync
+      const otherBoxActorIds = new Set<string>();
+      layout.boxes.forEach((b, idx) => {
+        if (idx !== boxIndex) {
+          for (const pid of b.participants) otherBoxActorIds.add(pid);
+        }
+      });
+
+      const touchesHoriz = handle.includes("e") || handle.includes("w");
+      let memberIds: Array<string> = [...box.participants];
+      if (touchesHoriz) {
+        const covered = layout.actors
+          .filter((a) => !otherBoxActorIds.has(a.actor.id) && a.cx >= left && a.cx <= right)
+          .map((a) => a.actor.id);
+        if (covered.length > 0) {
+          memberIds = covered;
+        } else {
+          // Always keep at least one actor (closest original member to the center of [left, right])
+          const midX = (left + right) / 2;
+          let closest = box.participants[0];
+          let bestDist = Number.POSITIVE_INFINITY;
+          for (const pid of box.participants) {
+            const actor = layout.actors.find((a) => a.actor.id === pid);
+            if (actor !== undefined) {
+              const d = Math.abs(actor.cx - midX);
+              if (d < bestDist) {
+                bestDist = d;
+                closest = pid;
+              }
+            }
+          }
+          if (closest !== undefined) memberIds = [closest];
+        }
+      }
+
       return $.evolve({
         activeDrag: {
           _tag: "BoxResize",
@@ -1981,6 +2019,7 @@ export const ArcDiagramApp = Html.component({
           y: Math.round(top),
           width: Math.round(right - left),
           height: Math.round(bottom - top),
+          memberIds,
         },
       });
     },
@@ -2068,12 +2107,57 @@ export const ArcDiagramApp = Html.component({
       }
 
       if (drag._tag === "BoxResize") {
-        const nextSource = setBoxBounds($.model.source, drag.boxIndex, {
-          x: drag.x,
-          y: drag.y,
-          width: drag.width,
-          height: drag.height,
-        });
+        const touchesHoriz = drag.handle.includes("e") || drag.handle.includes("w");
+        const touchesVert = drag.handle.includes("n") || drag.handle.includes("s");
+        const prevBox =
+          latestRenderedDiagram?.kind === "sequence"
+            ? latestRenderedDiagram.layout.boxes[drag.boxIndex]
+            : undefined;
+        const prevMembers = prevBox?.participants ?? [];
+        const membersChanged =
+          touchesHoriz &&
+          (drag.memberIds.length !== prevMembers.length ||
+            drag.memberIds.some((id, i) => id !== prevMembers[i]));
+
+        let nextSource = $.model.source;
+        // 1. Always sync Mermaid `box ... end` participants when horizontal span crosses lifelines
+        if (membersChanged) {
+          nextSource = setBoxParticipants(nextSource, drag.boxIndex, drag.memberIds);
+        }
+
+        // 2. Persist vertical bounds (and safe horizontal bounds only when membership stayed identical)
+        if (membersChanged) {
+          if (touchesVert) {
+            nextSource = setBoxBounds(nextSource, drag.boxIndex, {
+              y: drag.y,
+              height: drag.height,
+            });
+          } else {
+            // Preserve existing vertical bounds if any, but drop stale horizontal x/w so Mermaid auto-fits cleanly
+            const prevHadCustom = prevBox?.hasCustomBounds === true;
+            nextSource = prevHadCustom && prevBox !== undefined
+              ? setBoxBounds(nextSource, drag.boxIndex, {
+                  y: prevBox.y,
+                  height: prevBox.height,
+                })
+              : clearBoxBounds(nextSource, drag.boxIndex);
+          }
+        } else if (touchesVert && !touchesHoriz) {
+          // Pure vertical resize: keep horizontal bounds auto-fit to Mermaid `box ... end`
+          nextSource = setBoxBounds(nextSource, drag.boxIndex, {
+            y: drag.y,
+            height: drag.height,
+          });
+        } else {
+          // Horizontal tweak within the exact same participant span (clamped by layout invariant)
+          nextSource = setBoxBounds(nextSource, drag.boxIndex, {
+            x: drag.x,
+            y: drag.y,
+            width: drag.width,
+            height: drag.height,
+          });
+        }
+
         const selection: CanvasSelection = { _tag: "Box", boxIndex: drag.boxIndex };
         const nextModel: Model = {
           ...$.model,

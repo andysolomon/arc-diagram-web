@@ -19,6 +19,7 @@ export interface PositionedActor {
 
 export interface PositionedBox {
   readonly label: string;
+  readonly participants: ReadonlyArray<string>;
   readonly x: number;
   readonly y: number;
   readonly width: number;
@@ -651,13 +652,14 @@ export const layoutSequenceDiagram = (
 
   const lifelineBottomY = round4(Math.max(lifelineTopY + 80, y - 16));
 
-  // 3. Position participant group boxes (honoring optional %% @arc box <idx> bounds overrides)
+  // 3. Position participant group boxes (enforcing Canvas <-> Mermaid membership sync)
   const positionedBoxes: Array<PositionedBox> = [];
   for (const box of model.boxes) {
     const members = box.participants
       .map((id) => actorById.get(id))
       .filter((a): a is PositionedActor => a !== undefined);
     if (members.length === 0) continue;
+    const memberIdSet = new Set(members.map((m) => m.actor.id));
     const defaultMinX = Math.min(...members.map((m) => m.x)) - 12;
     const defaultMaxX = Math.max(...members.map((m) => m.x + m.width)) + 12;
     const defaultX = round4(Math.max(12, defaultMinX));
@@ -666,9 +668,24 @@ export const layoutSequenceDiagram = (
     const defaultHeight = snap4(lifelineBottomY - (topY - 28) + 12);
 
     const b = box.bounds;
-    const x = b?.x !== undefined ? round4(Math.max(8, b.x)) : defaultX;
+    let x = defaultX;
+    let width = defaultWidth;
+    if (b?.x !== undefined || b?.width !== undefined) {
+      const candX = b?.x !== undefined ? round4(Math.max(8, b.x)) : defaultX;
+      const candW = b?.width !== undefined ? Math.max(80, round4(b.width)) : defaultWidth;
+      const candRight = candX + candW;
+      // Box Sync Invariant: custom horizontal bounds are only valid if they enclose every
+      // declared Mermaid box member's lifeline and zero non-member lifelines.
+      const enclosesAllMembers = members.every((m) => m.cx >= candX && m.cx <= candRight);
+      const excludesAllNonMembers = actors.every(
+        (a) => memberIdSet.has(a.actor.id) || a.cx < candX || a.cx > candRight,
+      );
+      if (enclosesAllMembers && excludesAllNonMembers) {
+        x = candX;
+        width = candW;
+      }
+    }
     const y = b?.y !== undefined ? round4(Math.max(8, b.y)) : defaultY;
-    const width = b?.width !== undefined ? Math.max(80, round4(b.width)) : defaultWidth;
     const height = b?.height !== undefined ? Math.max(48, round4(b.height)) : defaultHeight;
 
     const hasCustomBounds =
@@ -678,6 +695,7 @@ export const layoutSequenceDiagram = (
     canvasWidth = Math.max(canvasWidth, snap4(x + width + 24));
     positionedBoxes.push({
       label: box.label,
+      participants: members.map((m) => m.actor.id),
       x,
       y,
       width,

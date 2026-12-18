@@ -71,6 +71,7 @@ export type ActiveCanvasDrag =
       readonly y: number;
       readonly width: number;
       readonly height: number;
+      readonly memberIds: ReadonlyArray<string>;
     };
 
 export interface SequenceCanvasCallbacks<Msg> {
@@ -1048,20 +1049,24 @@ export const renderInteractiveSequenceCanvas = <Msg>(
       ),
 
       // Interactive Actors + Lifelines
-      ...layout.actors.map((pa) =>
-        renderInteractiveActor(
+      ...layout.actors.map((pa) => {
+        const isBoxResizeMember =
+          options.activeDrag._tag === "BoxResize" &&
+          options.activeDrag.memberIds.includes(pa.actor.id);
+        return renderInteractiveActor(
           h,
           pa,
           layout,
           theme,
           options.selection._tag === "Actor" && options.selection.actorId === pa.actor.id,
           options.arrowDraft?.fromActorId === pa.actor.id,
-          (options.arrowDraft !== undefined || options.activeDrag._tag === "Endpoint") &&
-            snapTargetId === pa.actor.id,
+          isBoxResizeMember ||
+            ((options.arrowDraft !== undefined || options.activeDrag._tag === "Endpoint") &&
+              snapTargetId === pa.actor.id),
           options.tool,
           cb,
-        ),
-      ),
+        );
+      }),
 
       // Activations
       ...layout.activations.map((act) =>
@@ -1203,42 +1208,50 @@ export const renderInteractiveSequenceCanvas = <Msg>(
             };
 
             return h.g.attr("data-box-resize-overlay", String(boxIndex)).children(
-              // Live dashed preview outline & size badge while actively resizing
+              // Live dashed preview outline & synced-member / size badge while actively resizing
               activeResize !== undefined
-                ? h.g.attr("pointer-events", "none").children(
-                    h.rect.attrs({
-                      x: String(bx),
-                      y: String(by),
-                      width: String(bw),
-                      height: String(bh),
-                      rx: "8",
-                      fill: rgba(t.accentRgb, 0.07),
-                      stroke: t.accent,
-                      "stroke-width": "1.8",
-                      "stroke-dasharray": "6 4",
-                    }),
-                    h.rect.attrs({
-                      x: String(cx - 42),
-                      y: String(by + bh + 6),
-                      width: "84",
-                      height: "20",
-                      rx: "5",
-                      fill: t.paper,
-                      stroke: t.accent,
-                      "stroke-width": "1.1",
-                    }),
-                    h.svgText
-                      .attrs({
-                        x: String(cx),
-                        y: String(by + bh + 19),
-                        "text-anchor": "middle",
-                        fill: t.accent,
-                        "font-family": theme.fonts.mono,
-                        "font-size": "9.5",
-                        "font-weight": "700",
-                      })
-                      .children(`${Math.round(bw)} × ${Math.round(bh)}`),
-                  )
+                ? (() => {
+                    const touchesHoriz =
+                      activeResize.handle.includes("e") || activeResize.handle.includes("w");
+                    const badgeLabel = touchesHoriz
+                      ? `${activeResize.memberIds.join(" · ")} (${Math.round(bw)}×${Math.round(bh)})`
+                      : `${Math.round(bw)} × ${Math.round(bh)}`;
+                    const badgeW = Math.max(88, estimateTextWidth(badgeLabel, 9.5, 0.65) + 20);
+                    return h.g.attr("pointer-events", "none").children(
+                      h.rect.attrs({
+                        x: String(bx),
+                        y: String(by),
+                        width: String(bw),
+                        height: String(bh),
+                        rx: "8",
+                        fill: rgba(t.accentRgb, 0.07),
+                        stroke: t.accent,
+                        "stroke-width": "1.8",
+                        "stroke-dasharray": "6 4",
+                      }),
+                      h.rect.attrs({
+                        x: String(cx - badgeW / 2),
+                        y: String(by + bh + 6),
+                        width: String(badgeW),
+                        height: "20",
+                        rx: "5",
+                        fill: t.paper,
+                        stroke: t.accent,
+                        "stroke-width": "1.1",
+                      }),
+                      h.svgText
+                        .attrs({
+                          x: String(cx),
+                          y: String(by + bh + 19),
+                          "text-anchor": "middle",
+                          fill: t.accent,
+                          "font-family": theme.fonts.mono,
+                          "font-size": "9.5",
+                          "font-weight": "700",
+                        })
+                        .children(badgeLabel),
+                    );
+                  })()
                 : undefined,
               edgeHandle("n", cx, by),
               edgeHandle("s", cx, by + bh),
