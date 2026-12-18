@@ -1734,71 +1734,82 @@ export const ArcDiagramApp = Html.component({
         ),
       ),
 
-      // Bottom-Center Semantic Tool Dock (tldraw style)
+      // Bottom Unified HUD (Semantic Tool Dock + Zoom Controls — never overlap)
       h.div.class("bottom-dock-stack", desktopHasSidebar && "with-sidebar").children(
         renderToolSubBar(),
-        h.div.class("floating-pill tool-dock").children(
-          h.button
-            .class("icon-btn tool-btn", model.tool === "select" && "is-active")
-            .attr("title", "Select (V)")
-            .on("click", Message.SetTool({ tool: "select" }))
-            .children(Icons.CursorIcon(h), h.span.class("tool-key").children("V")),
-          h.button
-            .class("icon-btn tool-btn", model.tool === "hand" && "is-active")
-            .attr("title", "Hand / Pan (H)")
-            .on("click", Message.SetTool({ tool: "hand" }))
-            .children(Icons.HandIcon(h), h.span.class("tool-key").children("H")),
-          model.renderedInteractive ? h.span.class("pill-sep") : undefined,
-          model.renderedInteractive
-            ? h.button
-                .class("icon-btn tool-btn", model.tool === "actor" && "is-active")
-                .attr("title", "Add participant (A)")
-                .on("click", Message.PlaceActor())
-                .children(Icons.UserPlusIcon(h), "Actor", h.span.class("tool-key").children("A"))
-            : undefined,
-          model.renderedInteractive
-            ? h.button
-                .class("icon-btn tool-btn", model.tool === "arrow" && "is-active")
-                .attr("title", "Draw arrow between lifelines (C)")
-                .on("click", Message.SetTool({ tool: "arrow" }))
-                .children(Icons.ArrowRightIcon(h), "Arrow", h.span.class("tool-key").children("C"))
-            : undefined,
-          model.renderedInteractive
-            ? h.button
-                .class("icon-btn tool-btn", model.tool === "fragment" && "is-active")
-                .attr("title", "Insert fragment block (F)")
-                .on("click", Message.SetTool({ tool: "fragment" }))
-                .children(Icons.BracketsIcon(h), "Block", h.span.class("tool-key").children("F"))
-            : undefined,
-          model.renderedInteractive
-            ? h.button
-                .class("icon-btn tool-btn", model.tool === "note" && "is-active")
-                .attr("title", "Place note on actor (N)")
-                .on("click", Message.SetTool({ tool: "note" }))
-                .children(Icons.StickyNoteIcon(h), "Note", h.span.class("tool-key").children("N"))
-            : undefined,
-        ),
-      ),
+        h.div.class("bottom-hud-row").children(
+          h.div.class("floating-pill tool-dock").children(
+            h.button
+              .class("icon-btn tool-btn", model.tool === "select" && "is-active")
+              .attr("title", "Select (V)")
+              .on("click", Message.SetTool({ tool: "select" }))
+              .children(Icons.CursorIcon(h), h.span.class("tool-key").children("V")),
+            h.button
+              .class("icon-btn tool-btn", model.tool === "hand" && "is-active")
+              .attr("title", "Hand / Pan (H)")
+              .on("click", Message.SetTool({ tool: "hand" }))
+              .children(Icons.HandIcon(h), h.span.class("tool-key").children("H")),
+            model.renderedInteractive ? h.span.class("pill-sep") : undefined,
+            model.renderedInteractive
+              ? h.button
+                  .class("icon-btn tool-btn", model.tool === "actor" && "is-active")
+                  .attr("title", "Add participant (A)")
+                  .on("click", Message.PlaceActor())
+                  .children(Icons.UserPlusIcon(h), "Actor", h.span.class("tool-key").children("A"))
+              : undefined,
+            model.renderedInteractive
+              ? h.button
+                  .class("icon-btn tool-btn", model.tool === "arrow" && "is-active")
+                  .attr("title", "Draw arrow between lifelines (C)")
+                  .on("click", Message.SetTool({ tool: "arrow" }))
+                  .children(
+                    Icons.ArrowRightIcon(h),
+                    "Arrow",
+                    h.span.class("tool-key").children("C"),
+                  )
+              : undefined,
+            model.renderedInteractive
+              ? h.button
+                  .class("icon-btn tool-btn", model.tool === "fragment" && "is-active")
+                  .attr("title", "Insert fragment block (F)")
+                  .on("click", Message.SetTool({ tool: "fragment" }))
+                  .children(Icons.BracketsIcon(h), "Block", h.span.class("tool-key").children("F"))
+              : undefined,
+            model.renderedInteractive
+              ? h.button
+                  .class("icon-btn tool-btn", model.tool === "note" && "is-active")
+                  .attr("title", "Place note on actor (N)")
+                  .on("click", Message.SetTool({ tool: "note" }))
+                  .children(
+                    Icons.StickyNoteIcon(h),
+                    "Note",
+                    h.span.class("tool-key").children("N"),
+                  )
+              : undefined,
+          ),
 
-      // Bottom-Right Zoom Pill
-      h.div.class("floating-pill zoom-pill").children(
-        h.button
-          .class("icon-btn")
-          .attr("aria-label", "Zoom out")
-          .on("click", Message.ZoomBy({ delta: -0.15 }))
-          .children(Icons.MinusIcon(h)),
-        h.span.class("zoom-readout").children(`${Math.round(model.zoom * 100)}%`),
-        h.button
-          .class("icon-btn")
-          .attr("aria-label", "Zoom in")
-          .on("click", Message.ZoomBy({ delta: 0.15 }))
-          .children(Icons.PlusIcon(h)),
-        h.button
-          .class("icon-btn")
-          .attr("title", "Reset view (Cmd+0)")
-          .attr("aria-label", "Fit view")
-          .on("click", Message.ResetView())
-          .children(Icons.FitIcon(h)),
+          h.div.class("floating-pill zoom-pill").children(
+            h.button
+              .class("icon-btn")
+              .attr("title", "Zoom out")
+              .attr("aria-label", "Zoom out")
+              .on("click", Message.ZoomBy({ delta: -0.15 }))
+              .children(Icons.MinusIcon(h)),
+            h.span.class("zoom-readout").children(`${Math.round(model.zoom * 100)}%`),
+            h.button
+              .class("icon-btn")
+              .attr("title", "Zoom in")
+              .attr("aria-label", "Zoom in")
+              .on("click", Message.ZoomBy({ delta: 0.15 }))
+              .children(Icons.PlusIcon(h)),
+            h.button
+              .class("icon-btn")
+              .attr("title", "Fit view (Cmd+0)")
+              .attr("aria-label", "Fit view")
+              .on("click", Message.ResetView())
+              .children(Icons.FitIcon(h)),
+          ),
+        ),
       ),
 
       renderPopovers(),

@@ -352,7 +352,8 @@ body,
   position: relative;
   flex: 1;
   min-height: 0;
-  overflow: auto;
+  overflow-x: hidden;
+  overflow-y: auto;
   background: var(--ui-code-bg);
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 12.5px;
@@ -365,18 +366,18 @@ body,
 .code-editor-inner {
   position: relative;
   min-height: 100%;
-  min-width: 100%;
+  width: 100%;
   padding: 12px 0 48px 0;
 }
 
 .code-backdrop {
   pointer-events: none;
-  white-space: pre;
+  width: 100%;
 }
 
 .code-line {
   display: flex;
-  align-items: baseline;
+  align-items: flex-start;
   min-height: 21px;
   padding-right: 16px;
   border-left: 2px solid transparent;
@@ -403,7 +404,11 @@ body,
 }
 
 .code-txt {
-  white-space: pre;
+  flex: 1;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
   color: var(--ui-ink);
 }
 
@@ -454,7 +459,9 @@ body,
   line-height: inherit;
   font-variant-ligatures: none;
   font-feature-settings: "liga" 0, "calt" 0;
-  white-space: pre;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
   tab-size: 2;
   -webkit-text-fill-color: transparent;
 }
@@ -508,38 +515,60 @@ body,
 }
 
 /* ============================================================
-   BOTTOM-CENTER TOOL DOCK & CONTEXTUAL INSPECTOR PILL
+   BOTTOM HUD (TOOL DOCK + ZOOM PILL — GUARANTEED NON-OVERLAPPING)
    ============================================================ */
 .bottom-dock-stack {
   position: fixed;
-  left: 50%;
+  left: 14px;
+  right: 14px;
   bottom: 16px;
-  transform: translateX(-50%);
   z-index: 30;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 8px;
-  max-width: calc(100vw - 24px);
+  pointer-events: none;
   transition: left 200ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
+.bottom-dock-stack > * {
+  pointer-events: auto;
+}
+
 .bottom-dock-stack.with-sidebar {
-  left: calc(50% + 208px);
+  left: 420px;
+}
+
+.bottom-hud-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  max-width: 100%;
+  flex-wrap: nowrap;
 }
 
 .tool-dock {
-  height: 44px;
+  height: 42px;
   padding: 4px 6px;
   gap: 4px;
   border-radius: 12px;
+  flex-shrink: 1;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.tool-dock::-webkit-scrollbar {
+  display: none;
 }
 
 .tool-btn {
-  height: 34px;
-  padding: 0 10px;
+  height: 32px;
+  padding: 0 9px;
   border-radius: 8px;
   font-size: 12px;
+  flex-shrink: 0;
 }
 
 .tool-key {
@@ -555,7 +584,7 @@ body,
   gap: 5px;
   border-radius: 11px;
   flex-wrap: nowrap;
-  max-width: calc(100vw - 28px);
+  max-width: 100%;
   overflow-x: auto;
   scrollbar-width: none;
 }
@@ -607,16 +636,31 @@ body,
 }
 
 /* ============================================================
-   BOTTOM-RIGHT ZOOM CONTROLS
+   ZOOM CONTROLS (IN-FLOW NEXT TO TOOL DOCK)
    ============================================================ */
 .zoom-pill {
-  position: fixed;
-  right: 14px;
-  bottom: 16px;
-  z-index: 25;
-  height: 38px;
+  height: 42px;
   padding: 4px 6px;
   gap: 2px;
+  border-radius: 12px;
+  flex-shrink: 0;
+}
+
+@media (max-width: 1360px) {
+  .tool-key {
+    display: none;
+  }
+
+  .tool-btn {
+    padding: 0 8px;
+  }
+}
+
+@media (pointer: coarse) {
+  .kbd-hint,
+  .tool-key {
+    display: none;
+  }
 }
 
 .zoom-readout {
@@ -874,7 +918,7 @@ body,
   }
 
   .bottom-dock-stack.with-sidebar {
-    left: 50%;
+    left: 14px;
   }
 
   .editor-sheet {
@@ -1099,7 +1143,7 @@ body,
 }
 
 .mobile-editor-pane .code-textarea {
-  padding: 12px 14px 48px 38px;
+  padding: 12px 16px 48px 38px;
   font-size: 16px;
   line-height: 24px;
 }
