@@ -1,0 +1,1811 @@
+import { Cause, Effect, Queue, Schema, Stream } from "effect";
+import { Command, Mount, UiSchema } from "effect/ui";
+import { Html, HtmlSubscription } from "effect/ui/html";
+import {
+  addActor,
+  deleteActor,
+  deleteMessage,
+  deleteNote,
+  findElementAtLine,
+  indexMermaidSequence,
+  insertFragment,
+  insertMessage,
+  insertNote,
+  renameActor,
+  renameMessage,
+  renameNote,
+  reorderActor,
+  reorderMessage,
+  reverseMessageDirection,
+  SEQUENCE_ARROW_OPS,
+  setActorRole,
+  setMessageArrow,
+  toggleFocalMessage,
+  toggleMessageActivation,
+  type SequenceArrowOp,
+} from "../engine/bidirectional.ts";
+import {
+  renderSvgToPngBlob,
+  triggerBlobDownload,
+  triggerTextDownload,
+} from "../engine/export/png-browser.ts";
+import {
+  buildExportArtifacts,
+  renderLiveDiagram,
+  type RenderedDiagram,
+} from "../engine/pipeline.ts";
+import {
+  ACTOR_ROLES,
+  resolveThemeSync,
+  rgba,
+  THEME_NAMES,
+  type ActorRole,
+  type ColorMode,
+  type ThemeName,
+} from "../engine/themes.ts";
+import { DEFAULT_EXAMPLE, DIAGRAM_EXAMPLES } from "../examples/catalog.ts";
+import {
+  MountFallbackSvg,
+  renderInteractiveSequenceCanvas,
+  type CanvasSelection,
+  type CanvasTool,
+} from "./canvas-view.ts";
+import { renderHighlightedLine } from "./highlight.ts";
+import * as Icons from "./icons.ts";
+
+/* ============================================================================
+ * LIVE RENDER CACHE (holds non-Schema rich AST/layout values keyed by renderRev)
+ * ============================================================================ */
+let latestRenderedDiagram: RenderedDiagram | undefined = undefined;
+
+/* ============================================================================
+ * WHEEL ZOOM MOUNT (smooth Ctrl/Meta pinch or scroll zoom on canvas viewport)
+ * ============================================================================ */
+const CanvasWheelZoom = Mount.makeStream(
+  "CanvasWheelZoom",
+  {},
+  (el: HTMLElement) =>
+    Stream.callback<{ readonly deltaY: number; readonly pinch: boolean }>((queue) =>
+      Effect.acquireRelease(
+        Effect.sync(() => {
+          const onWheel = (ev: WheelEvent) => {
+            ev.preventDefault();
+            Queue.offerUnsafe(queue, { deltaY: ev.deltaY, pinch: ev.ctrlKey || ev.metaKey });
+          };
+          el.addEventListener("wheel", onWheel, { passive: false });
+          return () => el.removeEventListener("wheel", onWheel);
+        }),
+        (cleanup) => Effect.sync(cleanup),
+      ),
+    ),
+);
+
+/* ============================================================================
+ * MODEL & MESSAGES
+ * ============================================================================ */
+const ThemeNameSchema = Schema.Literals(["arc", "chalk", "amber", "cobalt", "ink"]);
+const PolaritySchema = Schema.Literals(["dark", "light", "auto"]);
+const ToolSchema = Schema.Literals(["select", "hand", "actor", "arrow", "fragment", "note"]);
+const ArrowOpSchema = Schema.Literals(["->>", "-->>", "--)", "<<->>", "-x"]);
+const PopoverSchema = Schema.Literals(["none", "examples", "theme", "export"]);
+const MobilePaneSchema = Schema.Literals(["diagram", "mermaid"]);
+const ExportKindSchema = Schema.Literals([
+  "copy-svg",
+  "svg",
+  "svg-auto",
+  "drawio",
+  "html",
+  "png",
+  "mmd",
+]);
+
+const SelectionSchema = Schema.Union([
+  Schema.Struct({ _tag: Schema.Literal("None") }),
+  Schema.Struct({ _tag: Schema.Literal("Actor"), actorId: Schema.String }),
+  Schema.Struct({ _tag: Schema.Literal("Message"), messageIndex: Schema.Number }),
+  Schema.Struct({ _tag: Schema.Literal("Note"), noteIndex: Schema.Number }),
+]);
+
+const ModelSchema = Schema.Struct({
+  source: Schema.String,
+  activeExampleId: Schema.String,
+  historyPast: Schema.Array(Schema.String),
+  historyFuture: Schema.Array(Schema.String),
+  theme: ThemeNameSchema,
+  polarity: PolaritySchema,
+  systemDark: Schema.Boolean,
+  dots: Schema.Boolean,
+  sidebarOpen: Schema.Boolean,
+  isMobile: Schema.Boolean,
+  isTablet: Schema.Boolean,
+  mobilePane: MobilePaneSchema,
+  tool: ToolSchema,
+  arrowOp: ArrowOpSchema,
+  selection: SelectionSchema,
+  arrowFromActorId: Schema.optional(Schema.String),
+  hoveredActorId: Schema.optional(Schema.String),
+  syncedLine: Schema.optional(Schema.Number),
+  zoom: Schema.Number,
+  panX: Schema.Number,
+  panY: Schema.Number,
+  panning: Schema.Boolean,
+  panStartX: Schema.Number,
+  panStartY: Schema.Number,
+  panOriginX: Schema.Number,
+  panOriginY: Schema.Number,
+  popover: PopoverSchema,
+  exampleFilter: Schema.String,
+  renderRev: Schema.Number,
+  renderedDiagramType: Schema.String,
+  renderedInteractive: Schema.Boolean,
+  renderedWidth: Schema.Number,
+  renderedHeight: Schema.Number,
+  needsFit: Schema.Boolean,
+  parseError: Schema.optional(Schema.String),
+  toast: Schema.optional(Schema.String),
+  labelDraft: Schema.String,
+});
+
+type Model = typeof ModelSchema.Type;
+
+const Message = UiSchema.TaggedEnum({
+  EditedSource: { value: Schema.String, selectionStart: Schema.NullOr(Schema.Number) },
+  ChangedCaret: { selectionStart: Schema.NullOr(Schema.Number) },
+  InsertedSnippet: { snippet: Schema.String },
+  SelectedExample: { id: Schema.String },
+  ChangedExampleFilter: { value: Schema.String },
+  CompletedRender: {
+    ok: Schema.Boolean,
+    diagramType: Schema.String,
+    interactive: Schema.Boolean,
+    width: Schema.Number,
+    height: Schema.Number,
+    error: Schema.optional(Schema.String),
+  },
+  ToggledSidebar: {},
+  SetMobilePane: { pane: MobilePaneSchema },
+  ChangedMediaMobile: { matches: Schema.Boolean },
+  ChangedMediaTablet: { matches: Schema.Boolean },
+  ChangedSystemDark: { dark: Schema.Boolean },
+  SetTheme: { theme: ThemeNameSchema },
+  SetPolarity: { polarity: PolaritySchema },
+  ToggledDots: {},
+  SetPopover: { popover: PopoverSchema },
+  SetTool: { tool: ToolSchema },
+  SetArrowOp: { op: ArrowOpSchema },
+  SelectActor: { actorId: Schema.String },
+  SelectMessage: { messageIndex: Schema.Number },
+  SelectNote: { noteIndex: Schema.Number },
+  ClearSelection: {},
+  HoverActor: { actorId: Schema.optional(Schema.String) },
+  ArrowClickActor: { actorId: Schema.String },
+  PlaceActor: {},
+  PlaceFragment: { operator: Schema.Literals(["alt", "opt", "loop"]) },
+  PlaceNoteOnActor: { actorId: Schema.String },
+  MutateArrowOp: { op: ArrowOpSchema },
+  ToggleActivation: {},
+  ToggleFocal: {},
+  ReverseMessage: {},
+  ReorderSelected: { direction: Schema.Literals([-1, 1]) },
+  SetSelectedActorRole: { role: Schema.Literals(["focal", "backend", "store", "external", "input", "optional", "security"]) },
+  ChangedLabelDraft: { value: Schema.String },
+  CommitLabelDraft: {},
+  DeleteSelected: {},
+  Undo: {},
+  Redo: {},
+  ZoomBy: { delta: Schema.Number },
+  ResetView: {},
+  WheelZoomed: { deltaY: Schema.Number, pinch: Schema.Boolean },
+  StartPan: { x: Schema.Number, y: Schema.Number },
+  MovePan: { x: Schema.Number, y: Schema.Number },
+  EndPan: {},
+  TriggerExport: { kind: ExportKindSchema },
+  CompletedExport: { toast: Schema.String },
+  ClearToast: {},
+});
+
+type Msg = typeof Message.Type;
+
+/* ============================================================================
+ * COMMANDS (Async Mermaid rendering & Exports)
+ * ============================================================================ */
+const resolveEffectiveMode = (polarity: Model["polarity"], systemDark: boolean): ColorMode =>
+  polarity === "auto" ? (systemDark ? "dark" : "light") : polarity;
+
+const RenderCommand = Command.make(
+  "RenderDiagram",
+  {
+    mode: "switch",
+    args: {
+      source: Schema.String,
+      theme: ThemeNameSchema,
+      mode: Schema.Literals(["dark", "light"]),
+      dots: Schema.Boolean,
+    },
+  },
+  ({ source, theme, mode, dots }) =>
+    renderLiveDiagram(source, { theme, mode, dots }).pipe(
+      Effect.match({
+        onSuccess: (rendered) => {
+          latestRenderedDiagram = rendered;
+          return Message.CompletedRender({
+            ok: true,
+            diagramType: rendered.diagramType,
+            interactive: rendered.kind === "sequence",
+            width: rendered.width,
+            height: rendered.height,
+          });
+        },
+        onFailure: (err) =>
+          Message.CompletedRender({
+            ok: false,
+            diagramType: latestRenderedDiagram?.diagramType ?? "unknown",
+            interactive: latestRenderedDiagram?.kind === "sequence",
+            width: latestRenderedDiagram?.width ?? 760,
+            height: latestRenderedDiagram?.height ?? 440,
+            error: err.message,
+          }),
+      }),
+    ),
+);
+
+const ExportCommand = Command.make(
+  "ExportDiagram",
+  {
+    args: {
+      kind: ExportKindSchema,
+      source: Schema.String,
+      theme: ThemeNameSchema,
+      mode: Schema.Literals(["dark", "light"]),
+      dots: Schema.Boolean,
+      baseName: Schema.String,
+    },
+  },
+  ({ kind, source, theme, mode, dots, baseName }) =>
+    Effect.gen(function* () {
+      if (kind === "mmd") {
+        triggerTextDownload(source, "text/plain;charset=utf-8", `${baseName}.mmd`);
+        return Message.CompletedExport({ toast: `Downloaded ${baseName}.mmd` });
+      }
+      const rendered =
+        latestRenderedDiagram ?? (yield* renderLiveDiagram(source, { theme, mode, dots }));
+      const artifacts = yield* buildExportArtifacts(source, rendered, { theme, mode, dots });
+
+      if (kind === "copy-svg") {
+        yield* Effect.tryPromise(() => navigator.clipboard.writeText(artifacts.svg));
+        return Message.CompletedExport({ toast: "Copied SVG to clipboard" });
+      }
+      if (kind === "svg") {
+        triggerTextDownload(artifacts.svg, "image/svg+xml;charset=utf-8", `${baseName}.svg`);
+        return Message.CompletedExport({ toast: `Downloaded ${baseName}.svg` });
+      }
+      if (kind === "svg-auto") {
+        triggerTextDownload(
+          artifacts.autoSvg,
+          "image/svg+xml;charset=utf-8",
+          `${baseName}.auto.svg`,
+        );
+        return Message.CompletedExport({ toast: `Downloaded ${baseName}.auto.svg (dark/light)` });
+      }
+      if (kind === "drawio") {
+        triggerTextDownload(
+          artifacts.drawioSvg,
+          "image/svg+xml;charset=utf-8",
+          `${baseName}.drawio.svg`,
+        );
+        return Message.CompletedExport({ toast: `Downloaded ${baseName}.drawio.svg` });
+      }
+      if (kind === "html") {
+        triggerTextDownload(artifacts.html, "text/html;charset=utf-8", `${baseName}.html`);
+        return Message.CompletedExport({ toast: `Downloaded ${baseName}.html` });
+      }
+      const pngBlob = yield* renderSvgToPngBlob(
+        artifacts.svg,
+        artifacts.width,
+        artifacts.height,
+        2,
+      );
+      triggerBlobDownload(pngBlob, `${baseName}.png`);
+      return Message.CompletedExport({ toast: `Downloaded ${baseName}.png (2x)` });
+    }).pipe(
+      Effect.catchCause((cause) =>
+        Effect.succeed(
+          Message.CompletedExport({
+            toast: `Export failed: ${Cause.pretty(cause).split("\n")[0] ?? "unknown error"}`,
+          }),
+        ),
+      ),
+    ),
+);
+
+const ToastTimerCommand = Command.make("ClearToastLater", { mode: "switch" }, () =>
+  Effect.sleep("2400 millis").pipe(Effect.as(Message.ClearToast())),
+);
+
+/* ============================================================================
+ * HELPERS
+ * ============================================================================ */
+const computeLineFromOffset = (text: string, offset: number | null): number => {
+  if (offset === null || offset < 0) return 1;
+  let line = 1;
+  const max = Math.min(offset, text.length);
+  for (let i = 0; i < max; i++) {
+    if (text.charCodeAt(i) === 10) line += 1;
+  }
+  return line;
+};
+
+const clampZoom = (z: number): number => Math.min(2.4, Math.max(0.22, Math.round(z * 100) / 100));
+
+const computeFitZoom = (
+  diagramWidth: number,
+  diagramHeight: number,
+  options: { readonly isMobile: boolean; readonly isTablet: boolean; readonly sidebarOpen: boolean },
+): number => {
+  if (typeof window === "undefined") return options.isMobile ? 0.42 : 1;
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const hasDesktopSidebar = options.sidebarOpen && !options.isMobile && !options.isTablet;
+  const availW = Math.max(220, vw - (hasDesktopSidebar ? 456 : options.isMobile ? 24 : 64));
+  const availH = Math.max(220, vh - (options.isMobile ? 210 : 176));
+  const fit = Math.min(1, availW / Math.max(1, diagramWidth), availH / Math.max(1, diagramHeight));
+  return clampZoom(fit);
+};
+
+const themeCssVars = (themeName: ThemeName, mode: ColorMode): Record<string, string> => {
+  const theme = resolveThemeSync(themeName, mode);
+  const t = theme.tokens;
+  const isDark = mode === "dark";
+  return {
+    "--ui-canvas": isDark ? t.paper : t.paper2,
+    "--ui-sheet": isDark ? (themeName === "arc" ? "#0e0e11" : t.paper2) : t.paper,
+    "--ui-surface": isDark ? t.paper2 : t.paper2,
+    "--ui-code-bg": isDark ? (themeName === "arc" ? "#09090c" : t.paper) : t.paper,
+    "--ui-border": t.ruleSolid,
+    "--ui-ink": t.ink,
+    "--ui-muted": t.muted,
+    "--ui-ln": isDark ? "rgba(255,255,255,0.28)" : "rgba(0,0,0,0.3)",
+    "--ui-dot": rgba(t.inkRgb, isDark ? 0.14 : 0.11),
+    "--ui-accent": t.accent,
+    "--ui-accent-ink": isDark ? "#ffffff" : "#ffffff",
+    "--ui-accent2": t.link,
+    "--ui-arc-comment": t.link,
+    "--ui-hover": isDark ? "rgba(255,255,255,0.07)" : "rgba(0,0,0,0.05)",
+    "--ui-active-bg": t.accentTint,
+    "--ui-active-ink": t.accent,
+    "--ui-active-border": rgba(t.accentRgb, 0.4),
+    "--ui-sync-bg": rgba(t.accentRgb, 0.12),
+    "--ui-shadow": isDark ? "0 8px 24px rgba(0,0,0,0.55)" : "0 6px 20px rgba(15,23,42,0.09)",
+    "--ui-shadow-lg": isDark ? "0 18px 48px rgba(0,0,0,0.72)" : "0 16px 40px rgba(15,23,42,0.14)",
+    "--ui-diagram-shadow": isDark
+      ? "0 20px 60px rgba(0,0,0,0.65)"
+      : "0 12px 36px rgba(15,23,42,0.08)",
+  };
+};
+
+const getDraftForSelection = (source: string, selection: CanvasSelection): string => {
+  const idx = indexMermaidSequence(source);
+  if (selection._tag === "Message") {
+    return idx.messages.find((m) => m.index === selection.messageIndex)?.text ?? "";
+  }
+  if (selection._tag === "Actor") {
+    if (latestRenderedDiagram?.kind === "sequence") {
+      return (
+        latestRenderedDiagram.model.actors.find((a) => a.id === selection.actorId)?.label ??
+        selection.actorId
+      );
+    }
+    return selection.actorId;
+  }
+  if (selection._tag === "Note") {
+    return idx.notes.find((n) => n.noteIndex === selection.noteIndex)?.text ?? "";
+  }
+  return "";
+};
+
+const getSyncedLineForSelection = (source: string, selection: CanvasSelection): number | undefined => {
+  const idx = indexMermaidSequence(source);
+  if (selection._tag === "Message") {
+    return idx.messages.find((m) => m.index === selection.messageIndex)?.line;
+  }
+  if (selection._tag === "Actor") {
+    return idx.actors.find((a) => a.id === selection.actorId)?.line;
+  }
+  if (selection._tag === "Note") {
+    return idx.notes.find((n) => n.noteIndex === selection.noteIndex)?.line;
+  }
+  return undefined;
+};
+
+const pushSourceChange = (model: Model, nextSource: string) => ({
+  source: nextSource,
+  historyPast: [...model.historyPast.slice(-39), model.source],
+  historyFuture: [] as ReadonlyArray<string>,
+});
+
+const issueRender = (model: Model, nextSource?: string) =>
+  RenderCommand.make({
+    source: nextSource ?? model.source,
+    theme: model.theme,
+    mode: resolveEffectiveMode(model.polarity, model.systemDark),
+    dots: model.dots,
+  });
+
+const THEME_SWATCH_COLOR: Record<ThemeName, string> = {
+  arc: "#ff2e93",
+  chalk: "#4b5563",
+  amber: "#d97706",
+  cobalt: "#2563eb",
+  ink: "#7c3aed",
+};
+
+const MOBILE_QUICK_SNIPPETS: ReadonlyArray<{ readonly label: string; readonly text: string }> = [
+  { label: "->>", text: "  A->>B: Call\n" },
+  { label: "-->>", text: "  B-->>A: Return\n" },
+  { label: "--)", text: "  A--)B: Async event\n" },
+  { label: "participant", text: "  participant Svc as Service\n" },
+  { label: "alt", text: "  alt Success\n    A->>B: OK\n  else Error\n    B--xA: Fail\n  end\n" },
+  { label: "loop", text: "  loop Retry\n    A->>B: Attempt\n  end\n" },
+  { label: "Note", text: "  Note over A: Details\n" },
+];
+
+/* ============================================================================
+ * MAIN EFFECT UI COMPONENT
+ * ============================================================================ */
+export const ArcDiagramApp = Html.component({
+  name: "ArcDiagramApp",
+  model: ModelSchema,
+  message: Message,
+}).make({
+  init: ($) => {
+    const initialSource = DEFAULT_EXAMPLE.source;
+    const isMobile = typeof window !== "undefined" ? window.innerWidth <= 768 : false;
+    const isTablet =
+      typeof window !== "undefined"
+        ? window.innerWidth > 768 && window.innerWidth <= 1024
+        : false;
+    const initial: Model = {
+      source: initialSource,
+      activeExampleId: DEFAULT_EXAMPLE.id,
+      historyPast: [],
+      historyFuture: [],
+      theme: "arc",
+      polarity: "dark",
+      systemDark: true,
+      dots: true,
+      sidebarOpen: !isMobile && !isTablet,
+      isMobile,
+      isTablet,
+      mobilePane: "diagram",
+      tool: "select",
+      arrowOp: "->>",
+      selection: { _tag: "None" },
+      arrowFromActorId: undefined,
+      hoveredActorId: undefined,
+      syncedLine: undefined,
+      zoom: isMobile ? 0.62 : 1,
+      panX: 0,
+      panY: 0,
+      panning: false,
+      panStartX: 0,
+      panStartY: 0,
+      panOriginX: 0,
+      panOriginY: 0,
+      popover: "none",
+      exampleFilter: "",
+      renderRev: 0,
+      renderedDiagramType: "sequence",
+      renderedInteractive: true,
+      renderedWidth: 760,
+      renderedHeight: 440,
+      needsFit: true,
+      parseError: undefined,
+      toast: undefined,
+      labelDraft: "",
+    };
+    return $.set(initial).run(
+      RenderCommand.make({
+        source: initialSource,
+        theme: "arc",
+        mode: "dark",
+        dots: true,
+      }),
+    );
+  },
+
+  update: {
+    EditedSource: ($, { value, selectionStart }) => {
+      const line = computeLineFromOffset(value, selectionStart);
+      const idx = indexMermaidSequence(value);
+      const el = findElementAtLine(idx, line);
+      const selection: CanvasSelection =
+        el?.kind === "actor"
+          ? { _tag: "Actor", actorId: el.actorId }
+          : el?.kind === "message"
+            ? { _tag: "Message", messageIndex: el.messageIndex }
+            : el?.kind === "note"
+              ? { _tag: "Note", noteIndex: el.noteIndex }
+              : { _tag: "None" };
+
+      const nextModel: Model = {
+        ...$.model,
+        ...pushSourceChange($.model, value),
+        syncedLine: line,
+        selection,
+        labelDraft: getDraftForSelection(value, selection),
+      };
+      return $.set(nextModel).run(issueRender(nextModel, value));
+    },
+
+    ChangedCaret: ($, { selectionStart }) => {
+      const line = computeLineFromOffset($.model.source, selectionStart);
+      const idx = indexMermaidSequence($.model.source);
+      const el = findElementAtLine(idx, line);
+      const selection: CanvasSelection =
+        el?.kind === "actor"
+          ? { _tag: "Actor", actorId: el.actorId }
+          : el?.kind === "message"
+            ? { _tag: "Message", messageIndex: el.messageIndex }
+            : el?.kind === "note"
+              ? { _tag: "Note", noteIndex: el.noteIndex }
+              : $.model.selection;
+      return $.evolve({
+        syncedLine: line,
+        selection,
+        labelDraft: getDraftForSelection($.model.source, selection),
+      });
+    },
+
+    InsertedSnippet: ($, { snippet }) => {
+      const base = $.model.source.endsWith("\n") ? $.model.source : `${$.model.source}\n`;
+      const nextSource = `${base}${snippet}`;
+      const nextModel: Model = {
+        ...$.model,
+        ...pushSourceChange($.model, nextSource),
+      };
+      return $.set(nextModel).run(issueRender(nextModel, nextSource));
+    },
+
+    SelectedExample: ($, { id }) => {
+      const ex = DIAGRAM_EXAMPLES.find((e) => e.id === id);
+      if (ex === undefined) return $.model;
+      const nextModel: Model = {
+        ...$.model,
+        ...pushSourceChange($.model, ex.source),
+        activeExampleId: ex.id,
+        selection: { _tag: "None" },
+        arrowFromActorId: undefined,
+        syncedLine: undefined,
+        popover: "none",
+        exampleFilter: "",
+        panX: 0,
+        panY: 0,
+        needsFit: true,
+        labelDraft: "",
+      };
+      return $.set(nextModel).run(issueRender(nextModel, ex.source));
+    },
+
+    ChangedExampleFilter: ($, { value }) => $.evolve({ exampleFilter: value }),
+
+    CompletedRender: ($, payload) => {
+      const nextZoom =
+        payload.ok && $.model.needsFit
+          ? computeFitZoom(payload.width, payload.height, {
+              isMobile: $.model.isMobile,
+              isTablet: $.model.isTablet,
+              sidebarOpen: $.model.sidebarOpen,
+            })
+          : $.model.zoom;
+      return $.evolve({
+        renderRev: $.model.renderRev + 1,
+        renderedDiagramType: payload.diagramType,
+        renderedInteractive: payload.interactive,
+        renderedWidth: payload.width,
+        renderedHeight: payload.height,
+        zoom: nextZoom,
+        needsFit: false,
+        parseError: payload.ok ? undefined : payload.error,
+      });
+    },
+
+    ToggledSidebar: ($) => {
+      const nextSidebar = !$.model.sidebarOpen;
+      const nextZoom = computeFitZoom($.model.renderedWidth, $.model.renderedHeight, {
+        isMobile: $.model.isMobile,
+        isTablet: $.model.isTablet,
+        sidebarOpen: nextSidebar,
+      });
+      return $.evolve({
+        sidebarOpen: nextSidebar,
+        zoom: nextZoom,
+        panX: 0,
+        panY: 0,
+        popover: "none",
+      });
+    },
+
+    SetMobilePane: ($, { pane }) =>
+      $.evolve({ mobilePane: pane, popover: "none", arrowFromActorId: undefined }),
+
+    ChangedMediaMobile: ($, { matches }) =>
+      $.evolve({
+        isMobile: matches,
+        sidebarOpen: matches ? false : !$.model.isTablet,
+        zoom: matches ? Math.min($.model.zoom, 0.72) : $.model.zoom,
+      }),
+
+    ChangedMediaTablet: ($, { matches }) =>
+      $.evolve({
+        isTablet: matches,
+        sidebarOpen: matches ? false : !$.model.isMobile,
+      }),
+
+    ChangedSystemDark: ($, { dark }) => {
+      const nextModel: Model = { ...$.model, systemDark: dark };
+      if ($.model.polarity === "auto") {
+        return $.set(nextModel).run(issueRender(nextModel));
+      }
+      return nextModel;
+    },
+
+    SetTheme: ($, { theme }) => {
+      const nextModel: Model = { ...$.model, theme };
+      return $.set(nextModel).run(issueRender(nextModel));
+    },
+
+    SetPolarity: ($, { polarity }) => {
+      const nextModel: Model = { ...$.model, polarity };
+      return $.set(nextModel).run(issueRender(nextModel));
+    },
+
+    ToggledDots: ($) => {
+      const nextModel: Model = { ...$.model, dots: !$.model.dots };
+      return $.set(nextModel).run(issueRender(nextModel));
+    },
+
+    SetPopover: ($, { popover }) =>
+      $.evolve({ popover: $.model.popover === popover ? "none" : popover }),
+
+    SetTool: ($, { tool }) =>
+      $.evolve({
+        tool,
+        arrowFromActorId: undefined,
+        popover: "none",
+      }),
+
+    SetArrowOp: ($, { op }) => $.evolve({ arrowOp: op }),
+
+    SelectActor: ($, { actorId }) => {
+      const selection: CanvasSelection = { _tag: "Actor", actorId };
+      return $.evolve({
+        selection,
+        syncedLine: getSyncedLineForSelection($.model.source, selection),
+        labelDraft: getDraftForSelection($.model.source, selection),
+        popover: "none",
+      });
+    },
+
+    SelectMessage: ($, { messageIndex }) => {
+      const selection: CanvasSelection = { _tag: "Message", messageIndex };
+      return $.evolve({
+        selection,
+        syncedLine: getSyncedLineForSelection($.model.source, selection),
+        labelDraft: getDraftForSelection($.model.source, selection),
+        popover: "none",
+      });
+    },
+
+    SelectNote: ($, { noteIndex }) => {
+      const selection: CanvasSelection = { _tag: "Note", noteIndex };
+      return $.evolve({
+        selection,
+        syncedLine: getSyncedLineForSelection($.model.source, selection),
+        labelDraft: getDraftForSelection($.model.source, selection),
+        popover: "none",
+      });
+    },
+
+    ClearSelection: ($) =>
+      $.evolve({
+        selection: { _tag: "None" },
+        arrowFromActorId: undefined,
+        popover: "none",
+        labelDraft: "",
+      }),
+
+    HoverActor: ($, { actorId }) => $.evolve({ hoveredActorId: actorId }),
+
+    ArrowClickActor: ($, { actorId }) => {
+      if ($.model.arrowFromActorId === undefined) {
+        return $.evolve({ arrowFromActorId: actorId, selection: { _tag: "Actor", actorId } });
+      }
+      const fromId = $.model.arrowFromActorId;
+      const defaultText =
+        fromId === actorId
+          ? "Validate"
+          : $.model.arrowOp === "-->>"
+            ? "200 OK"
+            : $.model.arrowOp === "--)"
+              ? "Emit event"
+              : $.model.arrowOp === "-x"
+                ? "Reject"
+                : "Request";
+      const inserted = insertMessage($.model.source, fromId, actorId, $.model.arrowOp, defaultText);
+      const selection: CanvasSelection = { _tag: "Message", messageIndex: inserted.insertedIndex };
+      const nextModel: Model = {
+        ...$.model,
+        ...pushSourceChange($.model, inserted.source),
+        arrowFromActorId: undefined,
+        tool: "select",
+        selection,
+        syncedLine: inserted.line,
+        labelDraft: defaultText,
+      };
+      return $.set(nextModel).run(issueRender(nextModel, inserted.source));
+    },
+
+    PlaceActor: ($) => {
+      const res = addActor($.model.source);
+      const selection: CanvasSelection = { _tag: "Actor", actorId: res.actorId };
+      const nextModel: Model = {
+        ...$.model,
+        ...pushSourceChange($.model, res.source),
+        tool: "select",
+        selection,
+        syncedLine: res.line,
+        labelDraft: getDraftForSelection(res.source, selection),
+      };
+      return $.set(nextModel).run(issueRender(nextModel, res.source));
+    },
+
+    PlaceFragment: ($, { operator }) => {
+      const res = insertFragment($.model.source, operator);
+      const nextModel: Model = {
+        ...$.model,
+        ...pushSourceChange($.model, res.source),
+        tool: "select",
+        syncedLine: res.line,
+      };
+      return $.set(nextModel).run(issueRender(nextModel, res.source));
+    },
+
+    PlaceNoteOnActor: ($, { actorId }) => {
+      const res = insertNote($.model.source, actorId);
+      const idx = indexMermaidSequence(res.source);
+      const noteIndex = Math.max(0, idx.notes.length - 1);
+      const selection: CanvasSelection = { _tag: "Note", noteIndex };
+      const nextModel: Model = {
+        ...$.model,
+        ...pushSourceChange($.model, res.source),
+        tool: "select",
+        selection,
+        syncedLine: res.line,
+        labelDraft: getDraftForSelection(res.source, selection),
+      };
+      return $.set(nextModel).run(issueRender(nextModel, res.source));
+    },
+
+    MutateArrowOp: ($, { op }) => {
+      if ($.model.selection._tag !== "Message") return $.model;
+      const nextSource = setMessageArrow($.model.source, $.model.selection.messageIndex, op);
+      if (nextSource === $.model.source) return $.model;
+      const nextModel: Model = { ...$.model, ...pushSourceChange($.model, nextSource) };
+      return $.set(nextModel).run(issueRender(nextModel, nextSource));
+    },
+
+    ToggleActivation: ($) => {
+      if ($.model.selection._tag !== "Message") return $.model;
+      const nextSource = toggleMessageActivation($.model.source, $.model.selection.messageIndex);
+      const nextModel: Model = { ...$.model, ...pushSourceChange($.model, nextSource) };
+      return $.set(nextModel).run(issueRender(nextModel, nextSource));
+    },
+
+    ToggleFocal: ($) => {
+      if ($.model.selection._tag !== "Message") return $.model;
+      const nextSource = toggleFocalMessage($.model.source, $.model.selection.messageIndex);
+      const nextModel: Model = { ...$.model, ...pushSourceChange($.model, nextSource) };
+      return $.set(nextModel).run(issueRender(nextModel, nextSource));
+    },
+
+    ReverseMessage: ($) => {
+      if ($.model.selection._tag !== "Message") return $.model;
+      const nextSource = reverseMessageDirection($.model.source, $.model.selection.messageIndex);
+      const nextModel: Model = { ...$.model, ...pushSourceChange($.model, nextSource) };
+      return $.set(nextModel).run(issueRender(nextModel, nextSource));
+    },
+
+    ReorderSelected: ($, { direction }) => {
+      if ($.model.selection._tag === "Message") {
+        const res = reorderMessage($.model.source, $.model.selection.messageIndex, direction);
+        if (res.source === $.model.source) return $.model;
+        const selection: CanvasSelection = { _tag: "Message", messageIndex: res.newIndex };
+        const nextModel: Model = {
+          ...$.model,
+          ...pushSourceChange($.model, res.source),
+          selection,
+          syncedLine: getSyncedLineForSelection(res.source, selection),
+        };
+        return $.set(nextModel).run(issueRender(nextModel, res.source));
+      }
+      if ($.model.selection._tag === "Actor") {
+        const nextSource = reorderActor($.model.source, $.model.selection.actorId, direction);
+        if (nextSource === $.model.source) return $.model;
+        const nextModel: Model = {
+          ...$.model,
+          ...pushSourceChange($.model, nextSource),
+          syncedLine: getSyncedLineForSelection(nextSource, $.model.selection),
+        };
+        return $.set(nextModel).run(issueRender(nextModel, nextSource));
+      }
+      return $.model;
+    },
+
+    SetSelectedActorRole: ($, { role }) => {
+      if ($.model.selection._tag !== "Actor") return $.model;
+      const nextSource = setActorRole($.model.source, $.model.selection.actorId, role);
+      const nextModel: Model = { ...$.model, ...pushSourceChange($.model, nextSource) };
+      return $.set(nextModel).run(issueRender(nextModel, nextSource));
+    },
+
+    ChangedLabelDraft: ($, { value }) => $.evolve({ labelDraft: value }),
+
+    CommitLabelDraft: ($) => {
+      const draft = $.model.labelDraft.trim();
+      if (draft.length === 0) return $.model;
+      let nextSource = $.model.source;
+      if ($.model.selection._tag === "Message") {
+        nextSource = renameMessage($.model.source, $.model.selection.messageIndex, draft);
+      } else if ($.model.selection._tag === "Actor") {
+        nextSource = renameActor($.model.source, $.model.selection.actorId, draft);
+      } else if ($.model.selection._tag === "Note") {
+        nextSource = renameNote($.model.source, $.model.selection.noteIndex, draft);
+      }
+      if (nextSource === $.model.source) return $.model;
+      const nextModel: Model = { ...$.model, ...pushSourceChange($.model, nextSource) };
+      return $.set(nextModel).run(issueRender(nextModel, nextSource));
+    },
+
+    DeleteSelected: ($) => {
+      let nextSource = $.model.source;
+      if ($.model.selection._tag === "Message") {
+        nextSource = deleteMessage($.model.source, $.model.selection.messageIndex);
+      } else if ($.model.selection._tag === "Actor") {
+        nextSource = deleteActor($.model.source, $.model.selection.actorId);
+      } else if ($.model.selection._tag === "Note") {
+        nextSource = deleteNote($.model.source, $.model.selection.noteIndex);
+      }
+      if (nextSource === $.model.source) return $.model;
+      const nextModel: Model = {
+        ...$.model,
+        ...pushSourceChange($.model, nextSource),
+        selection: { _tag: "None" },
+        syncedLine: undefined,
+        labelDraft: "",
+      };
+      return $.set(nextModel).run(issueRender(nextModel, nextSource));
+    },
+
+    Undo: ($) => {
+      if ($.model.historyPast.length === 0) return $.model;
+      const prev = $.model.historyPast[$.model.historyPast.length - 1]!;
+      const nextModel: Model = {
+        ...$.model,
+        source: prev,
+        historyPast: $.model.historyPast.slice(0, -1),
+        historyFuture: [$.model.source, ...$.model.historyFuture.slice(0, 39)],
+        selection: { _tag: "None" },
+        labelDraft: "",
+      };
+      return $.set(nextModel).run(issueRender(nextModel, prev));
+    },
+
+    Redo: ($) => {
+      if ($.model.historyFuture.length === 0) return $.model;
+      const next = $.model.historyFuture[0]!;
+      const nextModel: Model = {
+        ...$.model,
+        source: next,
+        historyPast: [...$.model.historyPast.slice(-39), $.model.source],
+        historyFuture: $.model.historyFuture.slice(1),
+        selection: { _tag: "None" },
+        labelDraft: "",
+      };
+      return $.set(nextModel).run(issueRender(nextModel, next));
+    },
+
+    ZoomBy: ($, { delta }) => $.evolve({ zoom: clampZoom($.model.zoom + delta) }),
+
+    ResetView: ($) =>
+      $.evolve({
+        zoom: computeFitZoom($.model.renderedWidth, $.model.renderedHeight, {
+          isMobile: $.model.isMobile,
+          isTablet: $.model.isTablet,
+          sidebarOpen: $.model.sidebarOpen,
+        }),
+        panX: 0,
+        panY: 0,
+      }),
+
+    WheelZoomed: ($, { deltaY, pinch }) => {
+      const factor = pinch ? -deltaY * 0.008 : -deltaY * 0.0012;
+      return $.evolve({ zoom: clampZoom($.model.zoom + factor) });
+    },
+
+    StartPan: ($, { x, y }) => {
+      if ($.model.tool !== "hand" && !$.model.isMobile) return $.model;
+      return $.evolve({
+        panning: true,
+        panStartX: x,
+        panStartY: y,
+        panOriginX: $.model.panX,
+        panOriginY: $.model.panY,
+      });
+    },
+
+    MovePan: ($, { x, y }) => {
+      if (!$.model.panning) return $.model;
+      return $.evolve({
+        panX: $.model.panOriginX + (x - $.model.panStartX),
+        panY: $.model.panOriginY + (y - $.model.panStartY),
+      });
+    },
+
+    EndPan: ($) => ($.model.panning ? $.evolve({ panning: false }) : $.model),
+
+    TriggerExport: ($, { kind }) => {
+      const ex = DIAGRAM_EXAMPLES.find((e) => e.id === $.model.activeExampleId);
+      const baseName = ex?.id ?? "arc-diagram";
+      return $.evolve({ popover: "none" }).run(
+        ExportCommand.make({
+          kind,
+          source: $.model.source,
+          theme: $.model.theme,
+          mode: resolveEffectiveMode($.model.polarity, $.model.systemDark),
+          dots: $.model.dots,
+          baseName,
+        }),
+      );
+    },
+
+    CompletedExport: ($, { toast }) => $.evolve({ toast }).run(ToastTimerCommand.make()),
+
+    ClearToast: ($) => $.evolve({ toast: undefined }),
+  },
+
+  subscriptions: ({ model }) => [
+    HtmlSubscription.onMediaQuery("(max-width: 768px)", (matches) =>
+      Message.ChangedMediaMobile({ matches }),
+    ),
+    HtmlSubscription.onMediaQuery("(min-width: 769px) and (max-width: 1024px)", (matches) =>
+      Message.ChangedMediaTablet({ matches }),
+    ),
+    HtmlSubscription.onMediaQuery("(prefers-color-scheme: dark)", (dark) =>
+      Message.ChangedSystemDark({ dark }),
+    ),
+    HtmlSubscription.onDocument(
+      "keydown",
+      (ev) => {
+        const mod = ev.meta || ev.ctrl;
+        if (mod && ev.key === "\\") return Message.ToggledSidebar();
+        if (mod && ev.key.toLowerCase() === "z" && !ev.editable) {
+          return ev.shift ? Message.Redo() : Message.Undo();
+        }
+        if (ev.key === "Escape") return Message.ClearSelection();
+        if (ev.editable) return undefined;
+
+        const lower = ev.key.toLowerCase();
+        if (lower === "v") return Message.SetTool({ tool: "select" });
+        if (lower === "h") return Message.SetTool({ tool: "hand" });
+        if (lower === "a" && model.renderedInteractive) return Message.SetTool({ tool: "actor" });
+        if (lower === "c" && model.renderedInteractive) return Message.SetTool({ tool: "arrow" });
+        if (lower === "f" && model.renderedInteractive) return Message.SetTool({ tool: "fragment" });
+        if (lower === "n" && model.renderedInteractive) return Message.SetTool({ tool: "note" });
+        if ((ev.key === "Backspace" || ev.key === "Delete") && model.selection._tag !== "None") {
+          return Message.DeleteSelected();
+        }
+        if (ev.key === "0" && mod) return Message.ResetView();
+        return undefined;
+      },
+      { preventDefault: true },
+    ),
+  ],
+
+  view: (h, model) => {
+    const effectiveMode = resolveEffectiveMode(model.polarity, model.systemDark);
+    const activeTheme = resolveThemeSync(model.theme, effectiveMode);
+    const cssVars = themeCssVars(model.theme, effectiveMode);
+    const activeExample =
+      DIAGRAM_EXAMPLES.find((e) => e.id === model.activeExampleId) ?? DEFAULT_EXAMPLE;
+    const seqIndex = indexMermaidSequence(model.source);
+
+    const renderDiagramContent = () => {
+      const rendered = latestRenderedDiagram;
+      if (rendered === undefined) {
+        return h.div.class("floating-pill").children("Rendering diagram...");
+      }
+      if (rendered.kind === "sequence") {
+        return renderInteractiveSequenceCanvas(
+          h,
+          rendered.layout,
+          activeTheme,
+          {
+            dots: model.dots,
+            tool: model.tool,
+            arrowOp: model.arrowOp,
+            selection: model.selection,
+            arrowDraft:
+              model.arrowFromActorId !== undefined
+                ? { fromActorId: model.arrowFromActorId, y: rendered.layout.lifelineTopY + 52 }
+                : undefined,
+            hoveredActorId: model.hoveredActorId,
+          },
+          {
+            onSelectActor: (actorId) => Message.SelectActor({ actorId }),
+            onSelectMessage: (messageIndex) => Message.SelectMessage({ messageIndex }),
+            onSelectNote: (noteIndex) => Message.SelectNote({ noteIndex }),
+            onClearSelection: () => Message.ClearSelection(),
+            onArrowClickActor: (actorId) => Message.ArrowClickActor({ actorId }),
+            onHoverActor: (actorId) => Message.HoverActor({ actorId }),
+            onPlaceNoteOnActor: (actorId) => Message.PlaceNoteOnActor({ actorId }),
+            onPlaceActor: () => Message.PlaceActor(),
+            onPlaceFragment: () => Message.PlaceFragment({ operator: "alt" }),
+          },
+        );
+      }
+      return h.div
+        .class("fallback-svg-host")
+        .onMount(MountFallbackSvg({ svg: rendered.svg }));
+    };
+
+    const renderCodeEditorSurface = () => {
+      const lines = model.source.split(/\r?\n/);
+      return h.div.class("code-editor-wrap").children(
+        h.div.class("code-editor-inner").children(
+          h.div
+            .class("code-backdrop")
+            .attr("aria-hidden", "true")
+            .children(
+              ...lines.map((line, i) =>
+                renderHighlightedLine(h, line, i + 1, model.syncedLine === i + 1),
+              ),
+            ),
+          h.textarea
+            .class("code-textarea")
+            .attrs({
+              spellcheck: "false",
+              autocapitalize: "off",
+              autocomplete: "off",
+              autocorrect: "off",
+              "aria-label": "Mermaid diagram source",
+            })
+            .value(model.source)
+            .on("input", ({ value, selectionStart }) =>
+              Message.EditedSource({ value, selectionStart }),
+            )
+            .on("selectionchange", ({ selectionStart }) =>
+              Message.ChangedCaret({ selectionStart }),
+            ),
+        ),
+      );
+    };
+
+    const renderSelectionInspector = () => {
+      const sel = model.selection;
+      if (!model.renderedInteractive || sel._tag === "None") return undefined;
+
+      if (sel._tag === "Message") {
+        const msg = seqIndex.messages.find((m) => m.index === sel.messageIndex);
+        if (msg === undefined) return undefined;
+        const isFocal = seqIndex.focalMessages.includes(msg.index);
+        const isActivated = msg.activationModifier === "+";
+        return h.div.class("floating-pill sub-pill").children(
+          h.input
+            .class("inline-label-input")
+            .attr("aria-label", "Message label")
+            .value(model.labelDraft)
+            .on("input", ({ value }) => Message.ChangedLabelDraft({ value }))
+            .on("blur", Message.CommitLabelDraft())
+            .on(
+              "keydown",
+              ({ key }) => (key === "Enter" ? Message.CommitLabelDraft() : undefined),
+              { preventDefault: true },
+            ),
+          h.span.class("pill-sep"),
+          ...SEQUENCE_ARROW_OPS.map((item) =>
+            h.button
+              .class("icon-btn", msg.arrow === item.op && "is-active")
+              .attr("title", item.label)
+              .on("click", Message.MutateArrowOp({ op: item.op }))
+              .children(item.op),
+          ),
+          h.span.class("pill-sep"),
+          h.button
+            .class("icon-btn", isActivated && "is-active")
+            .attr("title", "Toggle activation (+)")
+            .on("click", Message.ToggleActivation())
+            .children(Icons.ZapIcon(h)),
+          h.button
+            .class("icon-btn", isFocal && "is-active")
+            .attr("title", "Toggle focal highlight")
+            .on("click", Message.ToggleFocal())
+            .children(Icons.SparklesIcon(h)),
+          h.button
+            .class("icon-btn")
+            .attr("title", "Reverse direction")
+            .on("click", Message.ReverseMessage())
+            .children(Icons.ReverseIcon(h)),
+          h.button
+            .class("icon-btn")
+            .attr("title", "Move up")
+            .on("click", Message.ReorderSelected({ direction: -1 }))
+            .children(Icons.ChevronUpIcon(h)),
+          h.button
+            .class("icon-btn")
+            .attr("title", "Move down")
+            .on("click", Message.ReorderSelected({ direction: 1 }))
+            .children(Icons.ChevronDownIcon(h)),
+          h.button
+            .class("icon-btn is-danger")
+            .attr("title", "Delete message")
+            .on("click", Message.DeleteSelected())
+            .children(Icons.TrashIcon(h)),
+        );
+      }
+
+      if (sel._tag === "Actor") {
+        const actorId = sel.actorId;
+        const currentRole: ActorRole =
+          latestRenderedDiagram?.kind === "sequence"
+            ? (latestRenderedDiagram.model.actors.find((a) => a.id === actorId)?.role ?? "backend")
+            : "backend";
+        return h.div.class("floating-pill sub-pill").children(
+          h.input
+            .class("inline-label-input")
+            .attr("aria-label", "Participant label")
+            .value(model.labelDraft)
+            .on("input", ({ value }) => Message.ChangedLabelDraft({ value }))
+            .on("blur", Message.CommitLabelDraft())
+            .on(
+              "keydown",
+              ({ key }) => (key === "Enter" ? Message.CommitLabelDraft() : undefined),
+              { preventDefault: true },
+            ),
+          h.span.class("pill-sep"),
+          h.select
+            .class("role-select")
+            .attr("aria-label", "Participant role")
+            .value(currentRole)
+            .on("change", ({ value }) =>
+              Message.SetSelectedActorRole({ role: value as ActorRole }),
+            )
+            .children(
+              ...ACTOR_ROLES.map((r) =>
+                h.option.attr("value", r).selected(r === currentRole).children(r),
+              ),
+            ),
+          h.button
+            .class("icon-btn")
+            .attr("title", "Move left")
+            .on("click", Message.ReorderSelected({ direction: -1 }))
+            .children(Icons.ChevronLeftIcon(h)),
+          h.button
+            .class("icon-btn")
+            .attr("title", "Move right")
+            .on("click", Message.ReorderSelected({ direction: 1 }))
+            .children(Icons.ChevronRightIcon(h)),
+          h.button
+            .class("icon-btn is-danger")
+            .attr("title", "Delete participant")
+            .on("click", Message.DeleteSelected())
+            .children(Icons.TrashIcon(h)),
+        );
+      }
+
+      if (sel._tag === "Note") {
+        return h.div.class("floating-pill sub-pill").children(
+          h.input
+            .class("inline-label-input")
+            .attr("aria-label", "Note text")
+            .value(model.labelDraft)
+            .on("input", ({ value }) => Message.ChangedLabelDraft({ value }))
+            .on("blur", Message.CommitLabelDraft())
+            .on(
+              "keydown",
+              ({ key }) => (key === "Enter" ? Message.CommitLabelDraft() : undefined),
+              { preventDefault: true },
+            ),
+          h.button
+            .class("icon-btn is-danger")
+            .attr("title", "Delete note")
+            .on("click", Message.DeleteSelected())
+            .children(Icons.TrashIcon(h)),
+        );
+      }
+
+      return undefined;
+    };
+
+    const renderToolSubBar = () => {
+      if (!model.renderedInteractive) return undefined;
+      if (model.tool === "arrow") {
+        return h.div.class("floating-pill sub-pill").children(
+          ...SEQUENCE_ARROW_OPS.map((item) =>
+            h.button
+              .class("icon-btn", model.arrowOp === item.op && "is-active")
+              .on("click", Message.SetArrowOp({ op: item.op }))
+              .children(`${item.shortLabel} ${item.op}`),
+          ),
+          h.span.class("pill-sep"),
+          h.span
+            .class("hint-banner")
+            .children(
+              model.arrowFromActorId === undefined
+                ? "Click source actor"
+                : `From ${model.arrowFromActorId} -> click target`,
+            ),
+        );
+      }
+      if (model.tool === "fragment") {
+        return h.div.class("floating-pill sub-pill").children(
+          h.button
+            .class("icon-btn")
+            .on("click", Message.PlaceFragment({ operator: "alt" }))
+            .children("+ alt / else"),
+          h.button
+            .class("icon-btn")
+            .on("click", Message.PlaceFragment({ operator: "opt" }))
+            .children("+ opt"),
+          h.button
+            .class("icon-btn")
+            .on("click", Message.PlaceFragment({ operator: "loop" }))
+            .children("+ loop"),
+        );
+      }
+      if (model.tool === "note") {
+        return h.div
+          .class("floating-pill hint-banner")
+          .children("Click any actor card or lifeline to place a Note");
+      }
+      return renderSelectionInspector();
+    };
+
+    const renderPopovers = () => {
+      if (model.popover === "none") return undefined;
+
+      const q = model.exampleFilter.trim().toLowerCase();
+      const filteredExamples = DIAGRAM_EXAMPLES.filter(
+        (ex) =>
+          q.length === 0 ||
+          ex.name.toLowerCase().includes(q) ||
+          ex.typeLabel.toLowerCase().includes(q) ||
+          ex.description.toLowerCase().includes(q),
+      );
+
+      return h.div.children(
+        h.div
+          .class("popover-backdrop")
+          .on("click", Message.SetPopover({ popover: "none" })),
+
+        model.popover === "examples"
+          ? h.div.class("popover-card popover-examples").children(
+              h.div
+                .class("popover-title")
+                .children(
+                  h.span.children(`Diagram Examples (${DIAGRAM_EXAMPLES.length})`),
+                  h.button
+                    .class("icon-btn")
+                    .on("click", Message.SetPopover({ popover: "none" }))
+                    .children(Icons.XIcon(h)),
+                ),
+              h.input
+                .class("example-search")
+                .attrs({
+                  type: "search",
+                  placeholder: "Filter by type (Sequence, ER, State, Gantt...)",
+                })
+                .value(model.exampleFilter)
+                .on("input", ({ value }) => Message.ChangedExampleFilter({ value })),
+              h.div.class("example-list").children(
+                ...filteredExamples.map((ex) =>
+                  h.button
+                    .class("example-item", ex.id === model.activeExampleId && "is-selected")
+                    .on("click", Message.SelectedExample({ id: ex.id }))
+                    .children(
+                      h.div.children(
+                        h.div.class("example-item-title").children(ex.name),
+                        h.div.class("example-item-desc").children(ex.description),
+                      ),
+                      h.span.class("type-badge").children(ex.typeLabel),
+                    ),
+                ),
+              ),
+            )
+          : undefined,
+
+        model.popover === "theme"
+          ? h.div.class("popover-card popover-top-right").children(
+              h.div
+                .class("popover-title")
+                .children(
+                  h.span.children("Theme & Appearance"),
+                  h.button
+                    .class("icon-btn")
+                    .on("click", Message.SetPopover({ popover: "none" }))
+                    .children(Icons.XIcon(h)),
+                ),
+              h.div.class("theme-grid").children(
+                ...THEME_NAMES.map((name) =>
+                  h.button
+                    .class("theme-swatch-btn", model.theme === name && "is-active")
+                    .on("click", Message.SetTheme({ theme: name }))
+                    .children(
+                      h.span
+                        .class("theme-swatch-dot")
+                        .style({ background: THEME_SWATCH_COLOR[name] }),
+                      h.span.children(name),
+                    ),
+                ),
+              ),
+              h.div.class("mode-seg").children(
+                h.button
+                  .class("mode-seg-btn", model.polarity === "dark" && "is-active")
+                  .on("click", Message.SetPolarity({ polarity: "dark" }))
+                  .children(Icons.MoonIcon(h), "Dark"),
+                h.button
+                  .class("mode-seg-btn", model.polarity === "light" && "is-active")
+                  .on("click", Message.SetPolarity({ polarity: "light" }))
+                  .children(Icons.SunIcon(h), "Light"),
+                h.button
+                  .class("mode-seg-btn", model.polarity === "auto" && "is-active")
+                  .on("click", Message.SetPolarity({ polarity: "auto" }))
+                  .children(Icons.MonitorIcon(h), "Auto"),
+              ),
+              h.div.class("menu-list").children(
+                h.button
+                  .class("menu-item")
+                  .on("click", Message.ToggledDots())
+                  .children(
+                    h.span
+                      .style({ display: "inline-flex", alignItems: "center", gap: "8px" })
+                      .children(Icons.GridIcon(h), "Dot grid"),
+                    h.span.class("menu-item-meta").children(model.dots ? "On" : "Off"),
+                  ),
+              ),
+            )
+          : undefined,
+
+        model.popover === "export"
+          ? h.div.class("popover-card popover-top-right").children(
+              h.div
+                .class("popover-title")
+                .children(
+                  h.span.children("Export Diagram"),
+                  h.button
+                    .class("icon-btn")
+                    .on("click", Message.SetPopover({ popover: "none" }))
+                    .children(Icons.XIcon(h)),
+                ),
+              h.div.class("menu-list").children(
+                h.button
+                  .class("menu-item")
+                  .on("click", Message.TriggerExport({ kind: "copy-svg" }))
+                  .children(
+                    h.span
+                      .style({ display: "inline-flex", alignItems: "center", gap: "8px" })
+                      .children(Icons.CopyIcon(h), "Copy SVG"),
+                    h.span.class("menu-item-meta").children("clipboard"),
+                  ),
+                h.button
+                  .class("menu-item")
+                  .on("click", Message.TriggerExport({ kind: "svg" }))
+                  .children(
+                    h.span.children("Download SVG"),
+                    h.span.class("menu-item-meta").children(".svg"),
+                  ),
+                h.button
+                  .class("menu-item")
+                  .on("click", Message.TriggerExport({ kind: "svg-auto" }))
+                  .children(
+                    h.span.children("Adaptive SVG (Dark/Light)"),
+                    h.span.class("menu-item-meta").children(".auto.svg"),
+                  ),
+                h.button
+                  .class("menu-item")
+                  .on("click", Message.TriggerExport({ kind: "drawio" }))
+                  .children(
+                    h.span.children("Editable draw.io SVG"),
+                    h.span.class("menu-item-meta").children(".drawio.svg"),
+                  ),
+                h.button
+                  .class("menu-item")
+                  .on("click", Message.TriggerExport({ kind: "png" }))
+                  .children(
+                    h.span.children("Retina PNG (2x)"),
+                    h.span.class("menu-item-meta").children(".png"),
+                  ),
+                h.button
+                  .class("menu-item")
+                  .on("click", Message.TriggerExport({ kind: "html" }))
+                  .children(
+                    h.span.children("Standalone HTML"),
+                    h.span.class("menu-item-meta").children(".html"),
+                  ),
+                h.button
+                  .class("menu-item")
+                  .on("click", Message.TriggerExport({ kind: "mmd" }))
+                  .children(
+                    h.span.children("Mermaid source"),
+                    h.span.class("menu-item-meta").children(".mmd"),
+                  ),
+              ),
+            )
+          : undefined,
+      );
+    };
+
+    /* ========================================================================
+     * MOBILE LAYOUT (<= 768px): STRICTLY SINGLE-VIEW (DIAGRAM OR MERMAID)
+     * ======================================================================== */
+    if (model.isMobile) {
+      return h.div.class("arc-app").style(cssVars).children(
+        h.div.class("mobile-shell").children(
+          h.header.class("mobile-header").children(
+            h.div
+              .class("mobile-seg")
+              .attr("role", "tablist")
+              .children(
+                h.button
+                  .class("mobile-seg-btn", model.mobilePane === "diagram" && "is-active")
+                  .attrs({ role: "tab", "aria-selected": model.mobilePane === "diagram" ? "true" : "false" })
+                  .on("click", Message.SetMobilePane({ pane: "diagram" }))
+                  .children(Icons.ShapesIcon(h), "Diagram"),
+                h.button
+                  .class("mobile-seg-btn", model.mobilePane === "mermaid" && "is-active")
+                  .attrs({ role: "tab", "aria-selected": model.mobilePane === "mermaid" ? "true" : "false" })
+                  .on("click", Message.SetMobilePane({ pane: "mermaid" }))
+                  .children(Icons.CodeIcon(h), "Mermaid"),
+              ),
+            h.div.class("mobile-header-actions").children(
+              h.button
+                .class("mobile-icon-btn")
+                .attr("aria-label", "Examples")
+                .on("click", Message.SetPopover({ popover: "examples" }))
+                .children(Icons.BookOpenIcon(h)),
+              h.button
+                .class("mobile-icon-btn")
+                .attr("aria-label", "Theme")
+                .on("click", Message.SetPopover({ popover: "theme" }))
+                .children(Icons.PaletteIcon(h)),
+              h.button
+                .class("mobile-icon-btn")
+                .attr("aria-label", "Export")
+                .on("click", Message.SetPopover({ popover: "export" }))
+                .children(Icons.DownloadIcon(h)),
+            ),
+          ),
+
+          h.main.class("mobile-body").children(
+            model.mobilePane === "diagram"
+              ? h.div
+                  .class("mobile-canvas-stage", model.dots && "has-dots")
+                  .onMount(
+                    CanvasWheelZoom({}).pipe(
+                      Mount.map(({ deltaY, pinch }) => Message.WheelZoomed({ deltaY, pinch })),
+                    ),
+                  )
+                  .on("pointerdown", ({ x, y }) => Message.StartPan({ x, y }))
+                  .on("pointermove", ({ x, y }) => Message.MovePan({ x, y }))
+                  .on("pointerup", Message.EndPan())
+                  .on("pointercancel", Message.EndPan())
+                  .children(
+                    h.div
+                      .class("canvas-transform")
+                      .style({
+                        transform: `translate(${model.panX}px, ${model.panY}px) scale(${model.zoom})`,
+                      })
+                      .children(h.div.class("canvas-frame").children(renderDiagramContent())),
+
+                    h.div.class("floating-pill mobile-canvas-zoom").children(
+                      h.button
+                        .class("icon-btn")
+                        .attr("aria-label", "Zoom out")
+                        .on("click", Message.ZoomBy({ delta: -0.15 }))
+                        .children(Icons.MinusIcon(h)),
+                      h.button
+                        .class("icon-btn")
+                        .attr("aria-label", "Fit view")
+                        .on("click", Message.ResetView())
+                        .children(Icons.FitIcon(h)),
+                      h.button
+                        .class("icon-btn")
+                        .attr("aria-label", "Zoom in")
+                        .on("click", Message.ZoomBy({ delta: 0.15 }))
+                        .children(Icons.PlusIcon(h)),
+                    ),
+
+                    h.div.class("mobile-dock-wrap").children(
+                      renderToolSubBar(),
+                      model.renderedInteractive
+                        ? h.div.class("floating-pill mobile-thumb-dock").children(
+                            h.button
+                              .class("mobile-tool-btn", model.tool === "select" && "is-active")
+                              .attr("aria-label", "Select")
+                              .on("click", Message.SetTool({ tool: "select" }))
+                              .children(Icons.CursorIcon(h, 18)),
+                            h.button
+                              .class("mobile-tool-btn", model.tool === "hand" && "is-active")
+                              .attr("aria-label", "Pan")
+                              .on("click", Message.SetTool({ tool: "hand" }))
+                              .children(Icons.HandIcon(h, 18)),
+                            h.button
+                              .class("mobile-tool-btn")
+                              .attr("aria-label", "Add actor")
+                              .on("click", Message.PlaceActor())
+                              .children(Icons.UserPlusIcon(h, 18)),
+                            h.button
+                              .class("mobile-tool-btn", model.tool === "arrow" && "is-active")
+                              .attr("aria-label", "Connect arrow")
+                              .on("click", Message.SetTool({ tool: "arrow" }))
+                              .children(Icons.ArrowRightIcon(h, 18)),
+                            h.button
+                              .class("mobile-tool-btn")
+                              .attr("aria-label", "Undo")
+                              .disabled(model.historyPast.length === 0)
+                              .on("click", Message.Undo())
+                              .children(Icons.UndoIcon(h, 18)),
+                          )
+                        : undefined,
+                    ),
+                  )
+              : h.div.class("mobile-editor-pane").children(
+                  h.div.class("mobile-editor-meta").children(
+                    h.div.class("sheet-status-left").children(
+                      h.span.class("status-dot", model.parseError === undefined ? "is-ok" : "is-err"),
+                      h.span
+                        .class("sheet-status-msg", model.parseError !== undefined && "is-err")
+                        .children(
+                          model.parseError !== undefined
+                            ? model.parseError
+                            : `${activeExample.name} · ${model.renderedDiagramType}`,
+                        ),
+                    ),
+                    h.div.style({ display: "flex", gap: "4px" }).children(
+                      h.button
+                        .class("icon-btn")
+                        .attr("aria-label", "Undo")
+                        .disabled(model.historyPast.length === 0)
+                        .on("click", Message.Undo())
+                        .children(Icons.UndoIcon(h)),
+                      h.button
+                        .class("icon-btn")
+                        .attr("aria-label", "Redo")
+                        .disabled(model.historyFuture.length === 0)
+                        .on("click", Message.Redo())
+                        .children(Icons.RedoIcon(h)),
+                    ),
+                  ),
+                  renderCodeEditorSurface(),
+                  h.div.class("mobile-quick-bar").children(
+                    ...MOBILE_QUICK_SNIPPETS.map((item) =>
+                      h.button
+                        .class("quick-chip")
+                        .on("click", Message.InsertedSnippet({ snippet: item.text }))
+                        .children(item.label),
+                    ),
+                  ),
+                ),
+          ),
+        ),
+        renderPopovers(),
+        model.toast !== undefined
+          ? h.div.class("toast-pill").children(Icons.CheckIcon(h), model.toast)
+          : undefined,
+      );
+    }
+
+    /* ========================================================================
+     * DESKTOP & IPAD LAYOUT: FOCUS CANVAS + MINIMIZABLE FLOATING MERMAID SHEET
+     * ======================================================================== */
+    const desktopHasSidebar = model.sidebarOpen && !model.isTablet;
+
+    return h.div.class("arc-app").style(cssVars).children(
+      // Full-bleed interactive canvas
+      h.div
+        .class(
+          "canvas-stage",
+          model.dots && "has-dots",
+          desktopHasSidebar && "has-sidebar",
+          model.tool === "hand" && (model.panning ? "cursor-grabbing" : "cursor-grab"),
+          (model.tool === "arrow" || model.tool === "actor" || model.tool === "note") &&
+            "cursor-crosshair",
+        )
+        .onMount(
+          CanvasWheelZoom({}).pipe(
+            Mount.map(({ deltaY, pinch }) => Message.WheelZoomed({ deltaY, pinch })),
+          ),
+        )
+        .on("pointerdown", ({ x, y }) => Message.StartPan({ x, y }))
+        .on("pointermove", ({ x, y }) => Message.MovePan({ x, y }))
+        .on("pointerup", Message.EndPan())
+        .on("pointercancel", Message.EndPan())
+        .children(
+          h.div
+            .class("canvas-transform")
+            .style({
+              transform: `translate(${model.panX}px, ${model.panY}px) scale(${model.zoom})`,
+            })
+            .children(h.div.class("canvas-frame").children(renderDiagramContent())),
+        ),
+
+      // Left Mermaid Floating Sheet OR Minimized Top-Left Pill
+      model.sidebarOpen
+        ? h.aside.class("editor-sheet").attr("aria-label", "Mermaid editor").children(
+            h.div.class("sheet-header").children(
+              h.div.class("sheet-header-left").children(
+                h.span.class("brand-mark"),
+                h.span.class("brand-name").children("arc-diagram"),
+                h.span.class("status-dot", model.parseError === undefined ? "is-ok" : "is-err"),
+              ),
+              h.div.class("sheet-header-right").children(
+                h.button
+                  .class("icon-btn")
+                  .attr("title", "Minimize Mermaid panel (Cmd+\\)")
+                  .attr("aria-label", "Minimize Mermaid panel")
+                  .on("click", Message.ToggledSidebar())
+                  .children(Icons.PanelLeftCloseIcon(h), h.span.class("kbd-hint").children("⌘\\")),
+              ),
+            ),
+
+            h.div.class("example-bar").children(
+              h.button
+                .class("example-trigger")
+                .on("click", Message.SetPopover({ popover: "examples" }))
+                .children(
+                  Icons.BookOpenIcon(h),
+                  h.span.class("example-trigger-name").children(activeExample.name),
+                  h.span.class("type-badge").children(activeExample.typeLabel),
+                ),
+            ),
+
+            renderCodeEditorSurface(),
+
+            h.div.class("sheet-footer").children(
+              h.div.class("sheet-status-left").children(
+                h.span.class("status-dot", model.parseError === undefined ? "is-ok" : "is-err"),
+                h.span
+                  .class("sheet-status-msg", model.parseError !== undefined && "is-err")
+                  .children(
+                    model.parseError !== undefined
+                      ? model.parseError
+                      : model.renderedInteractive
+                        ? "Curated Arc renderer · Bidirectional sync"
+                        : `Mermaid fallback · ${model.renderedDiagramType}`,
+                  ),
+              ),
+              h.span.children(`${model.source.split(/\r?\n/).length} ln`),
+            ),
+          )
+        : h.div.class("floating-pill minimized-pill").children(
+            h.span.class("brand-mark"),
+            h.span.class("brand-name").children("arc-diagram"),
+            h.span.class("status-dot", model.parseError === undefined ? "is-ok" : "is-err"),
+            h.span.class("pill-sep"),
+            h.button
+              .class("icon-btn")
+              .attr("title", "Open Mermaid editor (Cmd+\\)")
+              .on("click", Message.ToggledSidebar())
+              .children(Icons.PanelLeftOpenIcon(h), "Mermaid"),
+            h.button
+              .class("icon-btn")
+              .attr("title", "Switch example diagram")
+              .on("click", Message.SetPopover({ popover: "examples" }))
+              .children(Icons.BookOpenIcon(h), activeExample.typeLabel),
+          ),
+
+      // Top-Right Action Bar (Undo/Redo, Theme, Export)
+      h.div.class("top-right-bar").children(
+        h.div.class("floating-pill").children(
+          h.button
+            .class("icon-btn")
+            .attr("title", "Undo (Cmd+Z)")
+            .attr("aria-label", "Undo")
+            .disabled(model.historyPast.length === 0)
+            .on("click", Message.Undo())
+            .children(Icons.UndoIcon(h)),
+          h.button
+            .class("icon-btn")
+            .attr("title", "Redo (Cmd+Shift+Z)")
+            .attr("aria-label", "Redo")
+            .disabled(model.historyFuture.length === 0)
+            .on("click", Message.Redo())
+            .children(Icons.RedoIcon(h)),
+          h.span.class("pill-sep"),
+          h.button
+            .class("icon-btn", model.popover === "theme" && "is-active")
+            .attr("title", "Theme & polarity")
+            .on("click", Message.SetPopover({ popover: "theme" }))
+            .children(Icons.PaletteIcon(h), model.theme),
+          h.span.class("pill-sep"),
+          h.button
+            .class("icon-btn is-accent")
+            .on("click", Message.SetPopover({ popover: "export" }))
+            .children(Icons.DownloadIcon(h), "Export"),
+        ),
+      ),
+
+      // Bottom-Center Semantic Tool Dock (tldraw style)
+      h.div.class("bottom-dock-stack", desktopHasSidebar && "with-sidebar").children(
+        renderToolSubBar(),
+        h.div.class("floating-pill tool-dock").children(
+          h.button
+            .class("icon-btn tool-btn", model.tool === "select" && "is-active")
+            .attr("title", "Select (V)")
+            .on("click", Message.SetTool({ tool: "select" }))
+            .children(Icons.CursorIcon(h), h.span.class("tool-key").children("V")),
+          h.button
+            .class("icon-btn tool-btn", model.tool === "hand" && "is-active")
+            .attr("title", "Hand / Pan (H)")
+            .on("click", Message.SetTool({ tool: "hand" }))
+            .children(Icons.HandIcon(h), h.span.class("tool-key").children("H")),
+          model.renderedInteractive ? h.span.class("pill-sep") : undefined,
+          model.renderedInteractive
+            ? h.button
+                .class("icon-btn tool-btn", model.tool === "actor" && "is-active")
+                .attr("title", "Add participant (A)")
+                .on("click", Message.PlaceActor())
+                .children(Icons.UserPlusIcon(h), "Actor", h.span.class("tool-key").children("A"))
+            : undefined,
+          model.renderedInteractive
+            ? h.button
+                .class("icon-btn tool-btn", model.tool === "arrow" && "is-active")
+                .attr("title", "Draw arrow between lifelines (C)")
+                .on("click", Message.SetTool({ tool: "arrow" }))
+                .children(Icons.ArrowRightIcon(h), "Arrow", h.span.class("tool-key").children("C"))
+            : undefined,
+          model.renderedInteractive
+            ? h.button
+                .class("icon-btn tool-btn", model.tool === "fragment" && "is-active")
+                .attr("title", "Insert fragment block (F)")
+                .on("click", Message.SetTool({ tool: "fragment" }))
+                .children(Icons.BracketsIcon(h), "Block", h.span.class("tool-key").children("F"))
+            : undefined,
+          model.renderedInteractive
+            ? h.button
+                .class("icon-btn tool-btn", model.tool === "note" && "is-active")
+                .attr("title", "Place note on actor (N)")
+                .on("click", Message.SetTool({ tool: "note" }))
+                .children(Icons.StickyNoteIcon(h), "Note", h.span.class("tool-key").children("N"))
+            : undefined,
+        ),
+      ),
+
+      // Bottom-Right Zoom Pill
+      h.div.class("floating-pill zoom-pill").children(
+        h.button
+          .class("icon-btn")
+          .attr("aria-label", "Zoom out")
+          .on("click", Message.ZoomBy({ delta: -0.15 }))
+          .children(Icons.MinusIcon(h)),
+        h.span.class("zoom-readout").children(`${Math.round(model.zoom * 100)}%`),
+        h.button
+          .class("icon-btn")
+          .attr("aria-label", "Zoom in")
+          .on("click", Message.ZoomBy({ delta: 0.15 }))
+          .children(Icons.PlusIcon(h)),
+        h.button
+          .class("icon-btn")
+          .attr("title", "Reset view (Cmd+0)")
+          .attr("aria-label", "Fit view")
+          .on("click", Message.ResetView())
+          .children(Icons.FitIcon(h)),
+      ),
+
+      renderPopovers(),
+
+      model.toast !== undefined
+        ? h.div.class("toast-pill").children(Icons.CheckIcon(h), model.toast)
+        : undefined,
+    );
+  },
+});
