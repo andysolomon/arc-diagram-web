@@ -59,24 +59,292 @@ import * as Icons from "./icons.ts";
 let latestRenderedDiagram: RenderedDiagram | undefined = undefined;
 
 /* ============================================================================
- * WHEEL ZOOM MOUNT (smooth Ctrl/Meta pinch or scroll zoom on canvas viewport)
+ * TLDRAW-STYLE VIEWPORT GESTURE MOUNT
+ * Supports:
+ * - Two-finger touch pinch-to-zoom (focal-point locked) + simultaneous two-finger pan
+ * - One-finger touch drag pan (with 6px tap threshold so taps still select elements)
+ * - Trackpad two-finger scroll to pan + trackpad pinch (ctrl/meta + wheel) focal zoom
+ * - Desktop mouse drag pan (Hand tool, middle button, Space+drag, or empty canvas drag)
  * ============================================================================ */
-const CanvasWheelZoom = Mount.makeStream(
-  "CanvasWheelZoom",
-  {},
-  (el: HTMLElement) =>
-    Stream.callback<{ readonly deltaY: number; readonly pinch: boolean }>((queue) =>
-      Effect.acquireRelease(
-        Effect.sync(() => {
+interface ViewportDelta {
+  readonly scaleFactor: number;
+  readonly focalX: number;
+  readonly focalY: number;
+  readonly dx: number;
+  readonly dy: number;
+}
+
+const isInteractiveDiagramTarget = (target: EventTarget | null): boolean => {
+  if (!(target instanceof Element)) return false;
+  return (
+    target.closest(
+      ".ia-actor-card, .ia-lifeline-hit, .ia-message, .ia-note, .floating-pill, .popover-card, button, input, select, textarea",
+    ) !== null
+  );
+};
+
+const stageCenter = (el: HTMLElement): { readonly cx: number; readonly cy: number } => {
+  const rect = el.getBoundingClientRect();
+  const padL = Number.parseFloat(window.getComputedStyle(el).paddingLeft) || 0;
+  return {
+    cx: rect.left + padL + (rect.width - padL) / 2,
+    cy: rect.top + rect.height / 2,
+  };
+};
+
+const CanvasViewportGestures = Mount.makeStream(
+  "CanvasViewportGestures",
+  { args: { isHandTool: Schema.Boolean } },
+  (el: HTMLElement, initialArgs, changes) =>
+    Stream.callback<ViewportDelta>((queue) =>
+      Effect.gen(function* () {
+        let isHand = initialArgs.isHandTool;
+        let spaceDown = false;
+
+        yield* Effect.forkScoped(
+          Stream.runForEach(changes, (next) =>
+            Effect.sync(() => {
+              isHand = next.isHandTool;
+            }),
+          ),
+        );
+
+        yield* Effect.acquireRelease(
+          Effect.sync(() => {
+
+          // ---- Wheel: trackpad scroll = pan, ctrl/meta + wheel = focal pinch-zoom ----
           const onWheel = (ev: WheelEvent) => {
             ev.preventDefault();
-            Queue.offerUnsafe(queue, { deltaY: ev.deltaY, pinch: ev.ctrlKey || ev.metaKey });
+            const isPinch = ev.ctrlKey || ev.metaKey;
+            if (isPinch) {
+              const { cx, cy } = stageCenter(el);
+              // Clamp extreme delta spikes while keeping smooth exponential zoom
+              const clamped = Math.max(-120, Math.min(120, ev.deltaY));
+              const scaleFactor = Math.exp(-clamped * 0.01);
+              Queue.offerUnsafe(queue, {
+                scaleFactor,
+                focalX: ev.clientX - cx,
+                focalY: ev.clientY - cy,
+                dx: 0,
+                dy: 0,
+              });
+            } else {
+              Queue.offerUnsafe(queue, {
+                scaleFactor: 1,
+                focalX: 0,
+                focalY: 0,
+                dx: -ev.deltaX,
+                dy: -ev.deltaY,
+              });
+            }
           };
+
+          // ---- Safari gesture events: prevent page-level browser zoom ----
+          const preventGesture = (ev: Event) => {
+            ev.preventDefault();
+          };
+
+          // ---- Touch: 2-finger focal pinch-zoom + pan, 1-finger drag pan ----
+          let pinchPrevDist = 0;
+          let pinchPrevMx = 0;
+          let pinchPrevMy = 0;
+          let touch1Active = false;
+          let touch1Moved = false;
+          let touch1StartX = 0;
+          let touch1StartY = 0;
+          let touch1PrevX = 0;
+          let touch1PrevY = 0;
+
+          const onTouchStart = (ev: TouchEvent) => {
+            if (ev.touches.length >= 2) {
+              ev.preventDefault();
+              touch1Active = false;
+              const t0 = ev.touches[0]!;
+              const t1 = ev.touches[1]!;
+              pinchPrevDist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+              pinchPrevMx = (t0.clientX + t1.clientX) / 2;
+              pinchPrevMy = (t0.clientY + t1.clientY) / 2;
+            } else if (ev.touches.length === 1) {
+              const target = ev.target;
+              if (target instanceof Element && target.closest(".floating-pill, .popover-card, button, input, select")) {
+                touch1Active = false;
+                return;
+              }
+              const t0 = ev.touches[0]!;
+              touch1Active = true;
+              touch1Moved = false;
+              touch1StartX = t0.clientX;
+              touch1StartY = t0.clientY;
+              touch1PrevX = t0.clientX;
+              touch1PrevY = t0.clientY;
+            }
+          };
+
+          const onTouchMove = (ev: TouchEvent) => {
+            if (ev.touches.length >= 2) {
+              ev.preventDefault();
+              const t0 = ev.touches[0]!;
+              const t1 = ev.touches[1]!;
+              const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+              const mx = (t0.clientX + t1.clientX) / 2;
+              const my = (t0.clientY + t1.clientY) / 2;
+              if (pinchPrevDist > 4) {
+                const { cx, cy } = stageCenter(el);
+                const scaleFactor = Math.max(0.5, Math.min(2, dist / pinchPrevDist));
+                Queue.offerUnsafe(queue, {
+                  scaleFactor,
+                  focalX: pinchPrevMx - cx,
+                  focalY: pinchPrevMy - cy,
+                  dx: mx - pinchPrevMx,
+                  dy: my - pinchPrevMy,
+                });
+              }
+              pinchPrevDist = dist;
+              pinchPrevMx = mx;
+              pinchPrevMy = my;
+              return;
+            }
+
+            if (ev.touches.length === 1 && touch1Active) {
+              const t0 = ev.touches[0]!;
+              const distFromStart = Math.hypot(t0.clientX - touch1StartX, t0.clientY - touch1StartY);
+              if (!touch1Moved && distFromStart < 6) return;
+              touch1Moved = true;
+              ev.preventDefault();
+              Queue.offerUnsafe(queue, {
+                scaleFactor: 1,
+                focalX: 0,
+                focalY: 0,
+                dx: t0.clientX - touch1PrevX,
+                dy: t0.clientY - touch1PrevY,
+              });
+              touch1PrevX = t0.clientX;
+              touch1PrevY = t0.clientY;
+            }
+          };
+
+          const onTouchEnd = (ev: TouchEvent) => {
+            if (ev.touches.length < 2) {
+              pinchPrevDist = 0;
+            }
+            if (ev.touches.length === 1) {
+              // Transition smoothly from 2-finger pinch to 1-finger without jump
+              const t0 = ev.touches[0]!;
+              touch1Active = true;
+              touch1Moved = true;
+              touch1StartX = t0.clientX;
+              touch1StartY = t0.clientY;
+              touch1PrevX = t0.clientX;
+              touch1PrevY = t0.clientY;
+            } else if (ev.touches.length === 0) {
+              touch1Active = false;
+              touch1Moved = false;
+            }
+          };
+
+          // ---- Mouse / Pen drag pan (Hand tool, middle button, Space+drag, or empty canvas) ----
+          let mousePanActive = false;
+          let mousePanDragged = false;
+          let mousePrevX = 0;
+          let mousePrevY = 0;
+          let mouseStartX = 0;
+          let mouseStartY = 0;
+
+          const onPointerDown = (ev: PointerEvent) => {
+            if (ev.pointerType === "touch") return;
+            const middleClick = ev.button === 1;
+            const leftClick = ev.button === 0;
+            if (!middleClick && !leftClick) return;
+            const canPan =
+              middleClick ||
+              isHand ||
+              spaceDown ||
+              (leftClick && !isInteractiveDiagramTarget(ev.target));
+            if (!canPan) return;
+            if (middleClick) ev.preventDefault();
+            mousePanActive = true;
+            mousePanDragged = false;
+            mouseStartX = ev.clientX;
+            mouseStartY = ev.clientY;
+            mousePrevX = ev.clientX;
+            mousePrevY = ev.clientY;
+            try {
+              el.setPointerCapture(ev.pointerId);
+            } catch {
+              // Ignore capture failures on synthetic events
+            }
+          };
+
+          const onPointerMove = (ev: PointerEvent) => {
+            if (ev.pointerType === "touch" || !mousePanActive) return;
+            const dist = Math.hypot(ev.clientX - mouseStartX, ev.clientY - mouseStartY);
+            if (!mousePanDragged && dist < 4) return;
+            mousePanDragged = true;
+            Queue.offerUnsafe(queue, {
+              scaleFactor: 1,
+              focalX: 0,
+              focalY: 0,
+              dx: ev.clientX - mousePrevX,
+              dy: ev.clientY - mousePrevY,
+            });
+            mousePrevX = ev.clientX;
+            mousePrevY = ev.clientY;
+          };
+
+          const onPointerUp = (ev: PointerEvent) => {
+            if (!mousePanActive) return;
+            mousePanActive = false;
+            try {
+              el.releasePointerCapture(ev.pointerId);
+            } catch {
+              // Ignore
+            }
+          };
+
+          const onKeyDown = (ev: KeyboardEvent) => {
+            if (ev.code === "Space" && !(ev.target instanceof HTMLInputElement || ev.target instanceof HTMLTextAreaElement)) {
+              spaceDown = true;
+            }
+          };
+          const onKeyUp = (ev: KeyboardEvent) => {
+            if (ev.code === "Space") spaceDown = false;
+          };
+
           el.addEventListener("wheel", onWheel, { passive: false });
-          return () => el.removeEventListener("wheel", onWheel);
+          el.addEventListener("touchstart", onTouchStart, { passive: false });
+          el.addEventListener("touchmove", onTouchMove, { passive: false });
+          el.addEventListener("touchend", onTouchEnd, { passive: true });
+          el.addEventListener("touchcancel", onTouchEnd, { passive: true });
+          el.addEventListener("gesturestart", preventGesture, { passive: false });
+          el.addEventListener("gesturechange", preventGesture, { passive: false });
+          el.addEventListener("gestureend", preventGesture, { passive: false });
+          el.addEventListener("pointerdown", onPointerDown);
+          el.addEventListener("pointermove", onPointerMove);
+          el.addEventListener("pointerup", onPointerUp);
+          el.addEventListener("pointercancel", onPointerUp);
+          window.addEventListener("keydown", onKeyDown);
+          window.addEventListener("keyup", onKeyUp);
+
+          return () => {
+            el.removeEventListener("wheel", onWheel);
+            el.removeEventListener("touchstart", onTouchStart);
+            el.removeEventListener("touchmove", onTouchMove);
+            el.removeEventListener("touchend", onTouchEnd);
+            el.removeEventListener("touchcancel", onTouchEnd);
+            el.removeEventListener("gesturestart", preventGesture);
+            el.removeEventListener("gesturechange", preventGesture);
+            el.removeEventListener("gestureend", preventGesture);
+            el.removeEventListener("pointerdown", onPointerDown);
+            el.removeEventListener("pointermove", onPointerMove);
+            el.removeEventListener("pointerup", onPointerUp);
+            el.removeEventListener("pointercancel", onPointerUp);
+            window.removeEventListener("keydown", onKeyDown);
+            window.removeEventListener("keyup", onKeyUp);
+          };
         }),
         (cleanup) => Effect.sync(cleanup),
-      ),
+      );
+      }),
     ),
 );
 
@@ -195,10 +463,13 @@ const Message = UiSchema.TaggedEnum({
   Redo: {},
   ZoomBy: { delta: Schema.Number },
   ResetView: {},
-  WheelZoomed: { deltaY: Schema.Number, pinch: Schema.Boolean },
-  StartPan: { x: Schema.Number, y: Schema.Number },
-  MovePan: { x: Schema.Number, y: Schema.Number },
-  EndPan: {},
+  ViewportCameraDelta: {
+    scaleFactor: Schema.Number,
+    focalX: Schema.Number,
+    focalY: Schema.Number,
+    dx: Schema.Number,
+    dy: Schema.Number,
+  },
   TriggerExport: { kind: ExportKindSchema },
   CompletedExport: { toast: Schema.String },
   ClearToast: {},
@@ -335,7 +606,7 @@ const computeLineFromOffset = (text: string, offset: number | null): number => {
   return line;
 };
 
-const clampZoom = (z: number): number => Math.min(2.4, Math.max(0.22, Math.round(z * 100) / 100));
+const clampZoom = (z: number): number => Math.min(3.5, Math.max(0.2, Math.round(z * 1000) / 1000));
 
 const computeFitZoom = (
   diagramWidth: number,
@@ -927,31 +1198,14 @@ export const ArcDiagramApp = Html.component({
         panY: 0,
       }),
 
-    WheelZoomed: ($, { deltaY, pinch }) => {
-      const factor = pinch ? -deltaY * 0.008 : -deltaY * 0.0012;
-      return $.evolve({ zoom: clampZoom($.model.zoom + factor) });
+    ViewportCameraDelta: ($, { scaleFactor, focalX, focalY, dx, dy }) => {
+      const oldZoom = $.model.zoom;
+      const nextZoom = clampZoom(oldZoom * scaleFactor);
+      const ratio = nextZoom / oldZoom;
+      const nextPanX = Math.round(($.model.panX * ratio + focalX * (1 - ratio) + dx) * 100) / 100;
+      const nextPanY = Math.round(($.model.panY * ratio + focalY * (1 - ratio) + dy) * 100) / 100;
+      return $.evolve({ zoom: nextZoom, panX: nextPanX, panY: nextPanY });
     },
-
-    StartPan: ($, { x, y }) => {
-      if ($.model.tool !== "hand" && !$.model.isMobile) return $.model;
-      return $.evolve({
-        panning: true,
-        panStartX: x,
-        panStartY: y,
-        panOriginX: $.model.panX,
-        panOriginY: $.model.panY,
-      });
-    },
-
-    MovePan: ($, { x, y }) => {
-      if (!$.model.panning) return $.model;
-      return $.evolve({
-        panX: $.model.panOriginX + (x - $.model.panStartX),
-        panY: $.model.panOriginY + (y - $.model.panStartY),
-      });
-    },
-
-    EndPan: ($) => ($.model.panning ? $.evolve({ panning: false }) : $.model),
 
     TriggerExport: ($, { kind }) => {
       const ex = DIAGRAM_EXAMPLES.find((e) => e.id === $.model.activeExampleId);
@@ -1490,14 +1744,10 @@ export const ArcDiagramApp = Html.component({
               ? h.div
                   .class("mobile-canvas-stage", model.dots && "has-dots")
                   .onMount(
-                    CanvasWheelZoom({}).pipe(
-                      Mount.map(({ deltaY, pinch }) => Message.WheelZoomed({ deltaY, pinch })),
+                    CanvasViewportGestures({ isHandTool: model.tool === "hand" }).pipe(
+                      Mount.map((delta) => Message.ViewportCameraDelta(delta)),
                     ),
                   )
-                  .on("pointerdown", ({ x, y }) => Message.StartPan({ x, y }))
-                  .on("pointermove", ({ x, y }) => Message.MovePan({ x, y }))
-                  .on("pointerup", Message.EndPan())
-                  .on("pointercancel", Message.EndPan())
                   .children(
                     h.div
                       .class("canvas-transform")
@@ -1621,14 +1871,10 @@ export const ArcDiagramApp = Html.component({
             "cursor-crosshair",
         )
         .onMount(
-          CanvasWheelZoom({}).pipe(
-            Mount.map(({ deltaY, pinch }) => Message.WheelZoomed({ deltaY, pinch })),
+          CanvasViewportGestures({ isHandTool: model.tool === "hand" }).pipe(
+            Mount.map((delta) => Message.ViewportCameraDelta(delta)),
           ),
         )
-        .on("pointerdown", ({ x, y }) => Message.StartPan({ x, y }))
-        .on("pointermove", ({ x, y }) => Message.MovePan({ x, y }))
-        .on("pointerup", Message.EndPan())
-        .on("pointercancel", Message.EndPan())
         .children(
           h.div
             .class("canvas-transform")
