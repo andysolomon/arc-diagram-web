@@ -653,6 +653,36 @@ export const insertFragment = (
 };
 
 /**
+ * Wraps the first two top-level participant declarations in a Mermaid `box <label> ... end` group.
+ */
+export const insertActorBox = (
+  source: string,
+  label = "Core Group",
+): { readonly source: string; readonly line: number } => {
+  const lines = source.split(/\r?\n/);
+  const declIndexes: Array<number> = [];
+  let inBox = false;
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = (lines[i] ?? "").trim();
+    if (/^box\b/i.test(trimmed)) inBox = true;
+    else if (inBox && /^end\s*$/i.test(trimmed)) inBox = false;
+    else if (!inBox && PARTICIPANT_RE.test(lines[i] ?? "")) {
+      declIndexes.push(i);
+      if (declIndexes.length === 2) break;
+    }
+  }
+  if (declIndexes.length === 0) {
+    return { source, line: 1 };
+  }
+  const start = declIndexes[0]!;
+  const end = declIndexes[declIndexes.length - 1]!;
+  const wrapped = lines.slice(start, end + 1).map((l) => `  ${l}`);
+  const next = [...lines];
+  next.splice(start, end - start + 1, `  box ${label}`, ...wrapped, `  end`);
+  return { source: next.join("\n"), line: start + 1 };
+};
+
+/**
  * Inserts a Mermaid Note over an actor.
  */
 export const insertNote = (

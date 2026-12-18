@@ -1,9 +1,12 @@
+import type { ThemeName } from "../engine/themes.ts";
+
 export interface DiagramExample {
   readonly id: string;
   readonly name: string;
   readonly typeLabel: string;
   readonly interactive: boolean;
   readonly description: string;
+  readonly recommendedTheme?: ThemeName | undefined;
   readonly source: string;
 }
 
@@ -22,8 +25,8 @@ export const DIAGRAM_EXAMPLES: ReadonlyArray<DiagramExample> = [
     source: `sequenceDiagram
   %% @arc title: Webhook delivery
   %% @arc actor App role=input tag=CLIENT sublabel=browser
-  %% @arc actor Api role=focal tag=FOCAL sublabel=edge worker
-  %% @arc actor Queue role=store tag=QUEUE sublabel=SQS FIFO
+  %% @arc actor Api role=focal tag=FOCAL sublabel="edge worker"
+  %% @arc actor Queue role=store tag=QUEUE sublabel="SQS FIFO"
   %% @arc actor Worker role=backend tag=CONSUMER sublabel=container
   %% @arc focal-message: 2
 
@@ -43,6 +46,41 @@ export const DIAGRAM_EXAMPLES: ReadonlyArray<DiagramExample> = [
     Worker--)App: Push status update
     deactivate Worker
   end
+`,
+  },
+  {
+    id: "commerce-checkout",
+    name: "Commerce checkout",
+    typeLabel: "Sequence",
+    interactive: true,
+    recommendedTheme: "cobalt",
+    description: "Boxed Commerce Core, autonumber, retry loop, multi-actor note, and legend",
+    source: `sequenceDiagram
+  %% @arc title: Commerce checkout
+  %% @arc actor Web role=backend tag=APP sublabel=Storefront
+  %% @arc actor Checkout role=focal tag=SVC sublabel="Order API"
+  %% @arc actor Stripe role=external tag=EXT sublabel="Payment gateway"
+  %% @arc actor Ledger role=backend tag=DB sublabel=Postgres
+  %% @arc focal-message: 6
+
+  autonumber
+  box Commerce Core
+    participant Web as Web App
+    participant Checkout as Checkout
+  end
+  participant Stripe as Stripe
+  participant Ledger as Ledger
+
+  Web->>+Checkout: POST /orders + idempotency-key
+  Checkout->>Checkout: Validate cart & reserve stock
+  loop retry <= 2 on timeout
+    Checkout->>+Stripe: POST /v1/charges
+    Stripe-->>-Checkout: 200 · charge_id
+  end
+  Checkout->>+Ledger: INSERT payment_event
+  Ledger->>-Checkout: committed
+  Checkout-->>-Web: 201 · order confirmed
+  Note over Checkout,Ledger: Outbox worker dispatches<br/>receipt email
 `,
   },
   {

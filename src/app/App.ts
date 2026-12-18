@@ -8,6 +8,7 @@ import {
   deleteNote,
   findElementAtLine,
   indexMermaidSequence,
+  insertActorBox,
   insertFragment,
   insertMessage,
   insertNote,
@@ -383,6 +384,7 @@ const ModelSchema = Schema.Struct({
   polarity: PolaritySchema,
   systemDark: Schema.Boolean,
   dots: Schema.Boolean,
+  showLegend: Schema.Boolean,
   sidebarOpen: Schema.Boolean,
   isMobile: Schema.Boolean,
   isTablet: Schema.Boolean,
@@ -438,6 +440,7 @@ const Message = UiSchema.TaggedEnum({
   SetTheme: { theme: ThemeNameSchema },
   SetPolarity: { polarity: PolaritySchema },
   ToggledDots: {},
+  ToggledLegend: {},
   SetPopover: { popover: PopoverSchema },
   SetTool: { tool: ToolSchema },
   SetArrowOp: { op: ArrowOpSchema },
@@ -449,6 +452,7 @@ const Message = UiSchema.TaggedEnum({
   ArrowClickActor: { actorId: Schema.String },
   PlaceActor: {},
   PlaceFragment: { operator: Schema.Literals(["alt", "opt", "loop"]) },
+  PlaceBox: {},
   PlaceNoteOnActor: { actorId: Schema.String },
   MutateArrowOp: { op: ArrowOpSchema },
   ToggleActivation: {},
@@ -492,10 +496,11 @@ const RenderCommand = Command.make(
       theme: ThemeNameSchema,
       mode: Schema.Literals(["dark", "light"]),
       dots: Schema.Boolean,
+      showLegend: Schema.Boolean,
     },
   },
-  ({ source, theme, mode, dots }) =>
-    renderLiveDiagram(source, { theme, mode, dots }).pipe(
+  ({ source, theme, mode, dots, showLegend }) =>
+    renderLiveDiagram(source, { theme, mode, dots, showLegend }).pipe(
       Effect.match({
         onSuccess: (rendered) => {
           latestRenderedDiagram = rendered;
@@ -529,18 +534,25 @@ const ExportCommand = Command.make(
       theme: ThemeNameSchema,
       mode: Schema.Literals(["dark", "light"]),
       dots: Schema.Boolean,
+      showLegend: Schema.Boolean,
       baseName: Schema.String,
     },
   },
-  ({ kind, source, theme, mode, dots, baseName }) =>
+  ({ kind, source, theme, mode, dots, showLegend, baseName }) =>
     Effect.gen(function* () {
       if (kind === "mmd") {
         triggerTextDownload(source, "text/plain;charset=utf-8", `${baseName}.mmd`);
         return Message.CompletedExport({ toast: `Downloaded ${baseName}.mmd` });
       }
       const rendered =
-        latestRenderedDiagram ?? (yield* renderLiveDiagram(source, { theme, mode, dots }));
-      const artifacts = yield* buildExportArtifacts(source, rendered, { theme, mode, dots });
+        latestRenderedDiagram ??
+        (yield* renderLiveDiagram(source, { theme, mode, dots, showLegend }));
+      const artifacts = yield* buildExportArtifacts(source, rendered, {
+        theme,
+        mode,
+        dots,
+        showLegend,
+      });
 
       if (kind === "copy-svg") {
         yield* Effect.tryPromise(() => navigator.clipboard.writeText(artifacts.svg));
@@ -700,6 +712,7 @@ const issueRender = (model: Model, nextSource?: string) =>
     theme: model.theme,
     mode: resolveEffectiveMode(model.polarity, model.systemDark),
     dots: model.dots,
+    showLegend: model.showLegend,
   });
 
 const THEME_SWATCH_COLOR: Record<ThemeName, string> = {
@@ -744,6 +757,7 @@ export const ArcDiagramApp = Html.component({
       polarity: "dark",
       systemDark: true,
       dots: true,
+      showLegend: true,
       sidebarOpen: !isMobile && !isTablet,
       isMobile,
       isTablet,
@@ -780,6 +794,7 @@ export const ArcDiagramApp = Html.component({
         theme: "arc",
         mode: "dark",
         dots: true,
+        showLegend: true,
       }),
     );
   },
@@ -844,6 +859,7 @@ export const ArcDiagramApp = Html.component({
         ...$.model,
         ...pushSourceChange($.model, ex.source),
         activeExampleId: ex.id,
+        theme: ex.recommendedTheme ?? $.model.theme,
         selection: { _tag: "None" },
         arrowFromActorId: undefined,
         syncedLine: undefined,
@@ -932,6 +948,11 @@ export const ArcDiagramApp = Html.component({
 
     ToggledDots: ($) => {
       const nextModel: Model = { ...$.model, dots: !$.model.dots };
+      return $.set(nextModel).run(issueRender(nextModel));
+    },
+
+    ToggledLegend: ($) => {
+      const nextModel: Model = { ...$.model, showLegend: !$.model.showLegend };
       return $.set(nextModel).run(issueRender(nextModel));
     },
 
@@ -1032,6 +1053,18 @@ export const ArcDiagramApp = Html.component({
 
     PlaceFragment: ($, { operator }) => {
       const res = insertFragment($.model.source, operator);
+      const nextModel: Model = {
+        ...$.model,
+        ...pushSourceChange($.model, res.source),
+        tool: "select",
+        syncedLine: res.line,
+      };
+      return $.set(nextModel).run(issueRender(nextModel, res.source));
+    },
+
+    PlaceBox: ($) => {
+      const res = insertActorBox($.model.source);
+      if (res.source === $.model.source) return $.model;
       const nextModel: Model = {
         ...$.model,
         ...pushSourceChange($.model, res.source),
@@ -1217,6 +1250,7 @@ export const ArcDiagramApp = Html.component({
           theme: $.model.theme,
           mode: resolveEffectiveMode($.model.polarity, $.model.systemDark),
           dots: $.model.dots,
+          showLegend: $.model.showLegend,
           baseName,
         }),
       );
@@ -1514,6 +1548,11 @@ export const ArcDiagramApp = Html.component({
             .class("icon-btn")
             .on("click", Message.PlaceFragment({ operator: "loop" }))
             .children("+ loop"),
+          h.span.class("pill-sep"),
+          h.button
+            .class("icon-btn")
+            .on("click", Message.PlaceBox())
+            .children("+ box"),
         );
       }
       if (model.tool === "note") {
@@ -1624,6 +1663,15 @@ export const ArcDiagramApp = Html.component({
                       .style({ display: "inline-flex", alignItems: "center", gap: "8px" })
                       .children(Icons.GridIcon(h), "Dot grid"),
                     h.span.class("menu-item-meta").children(model.dots ? "On" : "Off"),
+                  ),
+                h.button
+                  .class("menu-item")
+                  .on("click", Message.ToggledLegend())
+                  .children(
+                    h.span
+                      .style({ display: "inline-flex", alignItems: "center", gap: "8px" })
+                      .children(Icons.ShapesIcon(h), "Legend footer"),
+                    h.span.class("menu-item-meta").children(model.showLegend ? "On" : "Off"),
                   ),
               ),
             )

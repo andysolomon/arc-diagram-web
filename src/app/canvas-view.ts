@@ -3,12 +3,14 @@ import { Component, Mount } from "effect/ui";
 import type { Html } from "effect/ui/html";
 import type { SequenceArrowOp } from "../engine/bidirectional.ts";
 import { compositeOver, parseColor } from "../engine/contrast.ts";
-import type {
-  PositionedActor,
-  PositionedFragment,
-  PositionedMessage,
-  PositionedNote,
-  SequenceLayout,
+import {
+  estimateTextWidth,
+  type LegendItem,
+  type PositionedActor,
+  type PositionedFragment,
+  type PositionedMessage,
+  type PositionedNote,
+  type SequenceLayout,
 } from "../engine/diagrams/sequence/layout.ts";
 import { actorTreatment, rgba, type ResolvedTheme } from "../engine/themes.ts";
 
@@ -141,6 +143,8 @@ const renderMarkers = <Msg>(h: Html.H<Msg>, theme: ResolvedTheme) => {
   return h.defs.children(
     filledEnd("ia-arrow-call", t.muted),
     filledStart("ia-arrow-call-start", t.muted),
+    filledEnd("ia-arrow-link", t.link),
+    filledStart("ia-arrow-link-start", t.link),
     filledEnd("ia-arrow-focal", t.accent),
     filledStart("ia-arrow-focal-start", t.accent),
     filledEnd("ia-arrow-selected", t.link),
@@ -151,8 +155,8 @@ const renderMarkers = <Msg>(h: Html.H<Msg>, theme: ResolvedTheme) => {
     openEnd("ia-arrow-selected-open", t.link),
     crossEnd("ia-arrow-cross", t.accent),
     h.pattern
-      .attrs({ id: "ia-dots", width: "20", height: "20", patternUnits: "userSpaceOnUse" })
-      .children(h.circle.attrs({ cx: "10", cy: "10", r: "0.85", fill: rgba(t.inkRgb, 0.12) })),
+      .attrs({ id: "ia-dots", width: "16", height: "16", patternUnits: "userSpaceOnUse" })
+      .children(h.circle.attrs({ cx: "1", cy: "1", r: "0.75", fill: rgba(t.inkRgb, 0.1) })),
   );
 };
 
@@ -164,9 +168,6 @@ const renderFragmentFrame = <Msg>(
   const t = theme.tokens;
   const border = rgba(t.inkRgb, 0.22);
   const bg = rgba(t.inkRgb, 0.04);
-  const tabW = frag.tabWidth;
-  const tabH = 22;
-  const tabPath = `M${frag.x} ${frag.y} H${frag.x + tabW} L${frag.x + tabW - 6} ${frag.y + tabH} H${frag.x} Z`;
 
   return h.g.attr("data-fragment", frag.operator).children(
     h.rect.attrs({
@@ -174,20 +175,29 @@ const renderFragmentFrame = <Msg>(
       y: String(frag.y),
       width: String(frag.width),
       height: String(frag.height),
-      rx: "6",
+      rx: "4",
       fill: bg,
       stroke: border,
-      "stroke-width": "1",
+      "stroke-width": "0.9",
     }),
-    h.path.attrs({ d: tabPath, fill: t.paper, stroke: border, "stroke-width": "1" }),
+    h.rect.attrs({
+      x: String(frag.x),
+      y: String(frag.y),
+      width: String(frag.tabWidth),
+      height: "18",
+      rx: "2",
+      fill: t.paper,
+      stroke: border,
+      "stroke-width": "0.9",
+    }),
     h.svgText
       .attrs({
-        x: String(frag.x + 10),
-        y: String(frag.y + 15),
+        x: String(frag.x + 8),
+        y: String(frag.y + 12),
         fill: t.muted,
         "font-family": theme.fonts.mono,
-        "font-size": "10",
-        "font-weight": "700",
+        "font-size": "8.5",
+        "font-weight": "600",
         "letter-spacing": "0.08em",
       })
       .children(frag.operatorLabel),
@@ -198,7 +208,7 @@ const renderFragmentFrame = <Msg>(
         x2: String(frag.x + frag.width - 1),
         y2: String(div.y),
         stroke: rgba(t.inkRgb, 0.2),
-        "stroke-width": "1",
+        "stroke-width": "0.9",
         "stroke-dasharray": "4 4",
       }),
     ),
@@ -209,33 +219,54 @@ const renderFragmentGuards = <Msg>(
   h: Html.H<Msg>,
   frag: PositionedFragment,
   theme: ResolvedTheme,
+  fragMask: string,
 ) => {
   const t = theme.tokens;
   return h.g.children(
     frag.firstGuardText.length > 0
-      ? h.svgText
-          .attrs({
-            x: String(frag.x + frag.tabWidth + 10),
-            y: String(frag.firstGuardY),
-            fill: t.muted,
-            "font-family": theme.fonts.mono,
-            "font-size": "10.5",
-            "font-weight": "600",
-          })
-          .children(frag.firstGuardText)
+      ? h.g.children(
+          h.rect.attrs({
+            x: String(frag.x + 8),
+            y: String(frag.firstGuardY - 10),
+            width: String(estimateTextWidth(frag.firstGuardText, 8.5, 0.62, 0.04) + 12),
+            height: "14",
+            rx: "2",
+            fill: fragMask,
+          }),
+          h.svgText
+            .attrs({
+              x: String(frag.x + 12),
+              y: String(frag.firstGuardY),
+              fill: t.muted,
+              "font-family": theme.fonts.mono,
+              "font-size": "8.5",
+              "letter-spacing": "0.04em",
+            })
+            .children(frag.firstGuardText),
+        )
       : undefined,
     ...frag.dividers.map((div) =>
       div.guardText.length > 0
-        ? h.svgText
-            .attrs({
-              x: String(frag.x + 12),
-              y: String(div.guardY),
-              fill: t.muted,
-              "font-family": theme.fonts.mono,
-              "font-size": "10.5",
-              "font-weight": "600",
-            })
-            .children(div.guardText)
+        ? h.g.children(
+            h.rect.attrs({
+              x: String(frag.x + 8),
+              y: String(div.guardY - 10),
+              width: String(estimateTextWidth(div.guardText, 8.5, 0.62, 0.04) + 12),
+              height: "14",
+              rx: "2",
+              fill: fragMask,
+            }),
+            h.svgText
+              .attrs({
+                x: String(frag.x + 12),
+                y: String(div.guardY),
+                fill: t.muted,
+                "font-family": theme.fonts.mono,
+                "font-size": "8.5",
+                "letter-spacing": "0.04em",
+              })
+              .children(div.guardText),
+          )
         : undefined,
     ),
   );
@@ -255,9 +286,7 @@ const renderInteractiveActor = <Msg>(
   const tr = actorTreatment(theme, pa.actor.role);
   const t = theme.tokens;
   const hasSub = pa.actor.sublabel !== undefined && pa.actor.sublabel.length > 0;
-  const tagX = pa.x + (pa.width - pa.tagWidth) / 2;
-  const tagY = pa.y + 7;
-  const labelY = pa.y + (hasSub ? 34 : 39);
+  const labelY = pa.y + (hasSub ? 34 : 38);
   const sublabelY = pa.y + 48;
 
   const handleClick = () => {
@@ -286,8 +315,8 @@ const renderInteractiveActor = <Msg>(
         x2: String(pa.cx),
         y2: String(layout.lifelineBottomY),
         stroke: selected || arrowFrom || arrowSnapTarget ? highlightStroke : rgba(t.inkRgb, 0.22),
-        "stroke-width": selected || arrowFrom || arrowSnapTarget ? "2" : "1.25",
-        "stroke-dasharray": arrowFrom || arrowSnapTarget ? "6 3" : "5 5",
+        "stroke-width": selected || arrowFrom || arrowSnapTarget ? "1.8" : "1",
+        "stroke-dasharray": arrowFrom || arrowSnapTarget ? "6 3" : "4 4",
       }),
       // Wide invisible hit corridor on lifeline
       h.line
@@ -311,15 +340,15 @@ const renderInteractiveActor = <Msg>(
             y: String(pa.y - 5),
             width: String(pa.width + 10),
             height: String(pa.height + 10),
-            rx: "11",
+            rx: "10",
             fill: "none",
             stroke: highlightStroke,
-            "stroke-width": "1.75",
+            "stroke-width": "1.6",
             "stroke-dasharray": arrowSnapTarget ? "5 3" : undefined,
           })
         : undefined,
 
-      // Actor header card
+      // Actor header card (exact curated arc-diagram geometry: top-left hairline tag)
       h.g
         .class("ia-actor-card")
         .on("click", handleClick)
@@ -331,7 +360,7 @@ const renderInteractiveActor = <Msg>(
             y: String(pa.y),
             width: String(pa.width),
             height: String(pa.height),
-            rx: "8",
+            rx: "6",
             fill: t.paper,
           }),
           h.rect.attrs({
@@ -339,31 +368,30 @@ const renderInteractiveActor = <Msg>(
             y: String(pa.y),
             width: String(pa.width),
             height: String(pa.height),
-            rx: "8",
+            rx: "6",
             fill: tr.fill,
             stroke: selected ? highlightStroke : tr.stroke,
-            "stroke-width": selected || pa.actor.role === "focal" ? "2" : "1.4",
+            "stroke-width": selected ? "1.6" : "1",
             "stroke-dasharray": tr.strokeDasharray,
           }),
           h.rect.attrs({
-            x: String(tagX),
-            y: String(tagY),
+            x: String(pa.x + 8),
+            y: String(pa.y + 8),
             width: String(pa.tagWidth),
-            height: "13",
-            rx: "3",
+            height: "12",
+            rx: "2",
             fill: "none",
             stroke: tr.tagStroke,
-            "stroke-width": "0.9",
+            "stroke-width": "0.8",
           }),
           h.svgText
             .attrs({
-              x: String(pa.cx),
-              y: String(tagY + 9.5),
+              x: String(pa.x + 8 + pa.tagWidth / 2),
+              y: String(pa.y + 16.5),
               "text-anchor": "middle",
               fill: tr.tagFill,
               "font-family": theme.fonts.mono,
-              "font-size": "8.5",
-              "font-weight": "700",
+              "font-size": "8",
               "letter-spacing": "0.08em",
             })
             .children(pa.actor.tag),
@@ -374,21 +402,21 @@ const renderInteractiveActor = <Msg>(
               "text-anchor": "middle",
               fill: t.ink,
               "font-family": theme.fonts.sans,
-              "font-size": "13.5",
-              "font-weight": "700",
+              "font-size": "12",
+              "font-weight": "600",
             })
             .children(pa.actor.label),
-          pa.actor.sublabel !== undefined
+          hasSub
             ? h.svgText
                 .attrs({
                   x: String(pa.cx),
                   y: String(sublabelY),
                   "text-anchor": "middle",
                   fill: t.muted,
-                  "font-family": theme.fonts.mono,
-                  "font-size": "10",
+                  "font-family": theme.fonts.sans,
+                  "font-size": "9",
                 })
-                .children(pa.actor.sublabel)
+                .children(pa.actor.sublabel!)
             : undefined,
         ),
 
@@ -416,22 +444,22 @@ const renderInteractiveMessage = <Msg>(
 ) => {
   const t = theme.tokens;
   const isFocal = msg.styleKind === "focal";
+  const isLink = msg.styleKind === "link";
   const isAsync = msg.styleKind === "async";
-  const isReturn = msg.styleKind === "return";
   const isCross = msg.styleKind === "cross";
 
   const stroke = selected
     ? t.link
     : isFocal
       ? t.accent
-      : isAsync
+      : isLink
         ? t.link
         : isCross
           ? t.accent
           : t.muted;
 
-  const strokeWidth = selected ? "2.4" : isFocal ? "2.25" : isReturn ? "1.35" : "1.6";
-  const dashArray = msg.dashed ? (isReturn ? "6 4" : "5 4") : undefined;
+  const strokeWidth = selected ? "2" : isFocal ? "1.4" : "1.2";
+  const dashArray = msg.dashed ? "5,4" : undefined;
 
   const endMarker = (() => {
     if (msg.headEnd === "none") return undefined;
@@ -442,7 +470,9 @@ const renderInteractiveMessage = <Msg>(
       return isAsync ? "url(#ia-arrow-async)" : "url(#ia-arrow-return)";
     }
     if (selected) return "url(#ia-arrow-selected)";
-    return isFocal ? "url(#ia-arrow-focal)" : "url(#ia-arrow-call)";
+    if (isFocal) return "url(#ia-arrow-focal)";
+    if (isLink) return "url(#ia-arrow-link)";
+    return "url(#ia-arrow-call)";
   })();
 
   const startMarker =
@@ -451,15 +481,16 @@ const renderInteractiveMessage = <Msg>(
         ? "url(#ia-arrow-selected-start)"
         : isFocal
           ? "url(#ia-arrow-focal-start)"
-          : "url(#ia-arrow-call-start)"
+          : isLink
+            ? "url(#ia-arrow-link-start)"
+            : "url(#ia-arrow-call-start)"
       : undefined;
 
-  const labelFill = selected ? t.link : isFocal ? t.accent : isReturn ? t.muted : t.ink;
-  const labelWeight = selected || isFocal ? "700" : isReturn ? "500" : "600";
+  const labelFill = selected ? t.link : isFocal ? t.accent : isLink ? t.link : t.muted;
   const maskFill = msg.insideFragment ? fragMask : t.paper;
 
   const pathD = msg.isSelf
-    ? `M${msg.x1} ${msg.y} H${msg.x1 + msg.selfLoopWidth} V${msg.y + msg.selfLoopHeight} H${msg.x2}`
+    ? `M ${msg.x1} ${msg.y} L ${msg.x1 + msg.selfLoopWidth} ${msg.y} L ${msg.x1 + msg.selfLoopWidth} ${msg.y + msg.selfLoopHeight} L ${msg.x2} ${msg.y + msg.selfLoopHeight}`
     : undefined;
 
   return h.g
@@ -512,7 +543,6 @@ const renderInteractiveMessage = <Msg>(
             stroke,
             "stroke-width": strokeWidth,
             "stroke-dasharray": dashArray,
-            "stroke-linejoin": "round",
             "marker-end": endMarker,
           })
         : h.line.attrs({
@@ -532,7 +562,7 @@ const renderInteractiveMessage = <Msg>(
         y: String(msg.maskY),
         width: String(msg.maskWidth),
         height: String(msg.maskHeight),
-        rx: "4",
+        rx: "2",
         fill: maskFill,
         stroke: selected ? t.link : "none",
         "stroke-width": selected ? "1" : "0",
@@ -541,12 +571,11 @@ const renderInteractiveMessage = <Msg>(
         .attrs({
           x: String(msg.labelX),
           y: String(msg.labelY),
-          "text-anchor": msg.isSelf ? "start" : "middle",
+          "text-anchor": "middle",
           fill: labelFill,
           "font-family": msg.uppercase ? theme.fonts.mono : theme.fonts.sans,
-          "font-size": msg.uppercase ? "10.5" : "11.5",
-          "font-weight": labelWeight,
-          "letter-spacing": msg.uppercase ? "0.06em" : undefined,
+          "font-size": msg.uppercase ? "8.5" : "11",
+          "letter-spacing": msg.uppercase ? "0.06em" : "0",
         })
         .children(msg.displayText),
 
@@ -593,7 +622,7 @@ const renderInteractiveNote = <Msg>(
             y: String(note.y - 4),
             width: String(note.width + 8),
             height: String(note.height + 8),
-            rx: "8",
+            rx: "7",
             fill: "none",
             stroke: t.link,
             "stroke-width": "1.5",
@@ -604,28 +633,192 @@ const renderInteractiveNote = <Msg>(
         y: String(note.y),
         width: String(note.width),
         height: String(note.height),
-        rx: "5",
+        rx: "4",
         fill: t.paper2,
         stroke: selected ? t.link : t.ruleSolid,
-        "stroke-width": selected ? "1.5" : "1",
+        "stroke-width": selected ? "1.4" : "0.9",
       }),
       ...note.lines.map((line, i) =>
         h.svgText
           .attrs({
-            x: String(note.x + 12),
-            y: String(note.y + 19 + i * 16),
+            x: String(note.x + note.width / 2),
+            y: String(note.y + 18 + i * 14),
+            "text-anchor": "middle",
             fill: t.ink,
             "font-family": theme.fonts.sans,
-            "font-size": "11.5",
+            "font-size": "10",
           })
           .children(line),
       ),
     );
 };
 
+const renderLegendSwatch = <Msg>(
+  h: Html.H<Msg>,
+  item: LegendItem,
+  rowY: number,
+  theme: ResolvedTheme,
+) => {
+  const t = theme.tokens;
+  const textY = rowY + 8;
+
+  switch (item.kind) {
+    case "focal-actor":
+      return h.g.children(
+        h.rect.attrs({
+          x: String(item.x),
+          y: String(rowY),
+          width: "14",
+          height: "10",
+          rx: "2",
+          fill: t.accentTint,
+          stroke: t.accent,
+          "stroke-width": "1",
+        }),
+        h.svgText
+          .attrs({
+            x: String(item.x + 20),
+            y: String(textY),
+            fill: t.muted,
+            "font-size": "9",
+            "font-family": theme.fonts.sans,
+          })
+          .children(item.label),
+      );
+    case "activation":
+      return h.g.children(
+        h.rect.attrs({
+          x: String(item.x + 4),
+          y: String(rowY - 4),
+          width: "6",
+          height: "16",
+          fill: rgba(t.inkRgb, 0.06),
+          stroke: t.muted,
+          "stroke-width": "0.8",
+        }),
+        h.svgText
+          .attrs({
+            x: String(item.x + 18),
+            y: String(textY),
+            fill: t.muted,
+            "font-size": "9",
+            "font-family": theme.fonts.sans,
+          })
+          .children(item.label),
+      );
+    case "link":
+      return h.g.children(
+        h.line.attrs({
+          x1: String(item.x),
+          y1: String(rowY + 5),
+          x2: String(item.x + 28),
+          y2: String(rowY + 5),
+          stroke: t.link,
+          "stroke-width": "1.2",
+          "marker-end": "url(#ia-arrow-link)",
+        }),
+        h.svgText
+          .attrs({
+            x: String(item.x + 36),
+            y: String(textY),
+            fill: t.muted,
+            "font-size": "9",
+            "font-family": theme.fonts.sans,
+          })
+          .children(item.label),
+      );
+    case "call":
+      return h.g.children(
+        h.line.attrs({
+          x1: String(item.x),
+          y1: String(rowY + 5),
+          x2: String(item.x + 28),
+          y2: String(rowY + 5),
+          stroke: t.muted,
+          "stroke-width": "1.2",
+          "marker-end": "url(#ia-arrow-call)",
+        }),
+        h.svgText
+          .attrs({
+            x: String(item.x + 36),
+            y: String(textY),
+            fill: t.muted,
+            "font-size": "9",
+            "font-family": theme.fonts.sans,
+          })
+          .children(item.label),
+      );
+    case "return":
+      return h.g.children(
+        h.line.attrs({
+          x1: String(item.x),
+          y1: String(rowY + 5),
+          x2: String(item.x + 28),
+          y2: String(rowY + 5),
+          stroke: t.muted,
+          "stroke-width": "1.2",
+          "stroke-dasharray": "5,4",
+          "marker-end": "url(#ia-arrow-call)",
+        }),
+        h.svgText
+          .attrs({
+            x: String(item.x + 36),
+            y: String(textY),
+            fill: t.muted,
+            "font-size": "9",
+            "font-family": theme.fonts.sans,
+          })
+          .children(item.label),
+      );
+    case "async":
+      return h.g.children(
+        h.line.attrs({
+          x1: String(item.x),
+          y1: String(rowY + 5),
+          x2: String(item.x + 28),
+          y2: String(rowY + 5),
+          stroke: t.muted,
+          "stroke-width": "1.2",
+          "stroke-dasharray": "5,4",
+          "marker-end": "url(#ia-arrow-return)",
+        }),
+        h.svgText
+          .attrs({
+            x: String(item.x + 36),
+            y: String(textY),
+            fill: t.muted,
+            "font-size": "9",
+            "font-family": theme.fonts.sans,
+          })
+          .children(item.label),
+      );
+    case "focal-message":
+      return h.g.children(
+        h.line.attrs({
+          x1: String(item.x),
+          y1: String(rowY + 5),
+          x2: String(item.x + 28),
+          y2: String(rowY + 5),
+          stroke: t.accent,
+          "stroke-width": "1.4",
+          "marker-end": "url(#ia-arrow-focal)",
+        }),
+        h.svgText
+          .attrs({
+            x: String(item.x + 36),
+            y: String(textY),
+            fill: t.muted,
+            "font-size": "9",
+            "font-family": theme.fonts.sans,
+          })
+          .children(item.label),
+      );
+  }
+};
+
 /**
  * Renders the curated interactive Sequence diagram as native Effect UI SVG nodes
- * with direct-manipulation click/snap handles synced to the Mermaid source.
+ * matching our curated arc-diagram visual spec with direct-manipulation handles.
  */
 export const renderInteractiveSequenceCanvas = <Msg>(
   h: Html.H<Msg>,
@@ -666,6 +859,7 @@ export const renderInteractiveSequenceCanvas = <Msg>(
     .children(
       renderMarkers(h, theme),
 
+      // Paper background
       h.rect
         .attrs({
           x: "0",
@@ -674,7 +868,7 @@ export const renderInteractiveSequenceCanvas = <Msg>(
           height: String(layout.height),
           rx: "10",
           fill: t.paper,
-          stroke: t.ruleSolid,
+          stroke: rgba(t.inkRgb, 0.08),
           "stroke-width": "1",
         })
         .on("click", () => {
@@ -695,6 +889,7 @@ export const renderInteractiveSequenceCanvas = <Msg>(
           })
         : undefined,
 
+      // Boxes (clean solid hairline container matching curated arc-diagram style)
       ...layout.boxes.map((box) =>
         h.g.children(
           h.rect.attrs({
@@ -702,11 +897,10 @@ export const renderInteractiveSequenceCanvas = <Msg>(
             y: String(box.y),
             width: String(box.width),
             height: String(box.height),
-            rx: "10",
+            rx: "8",
             fill: rgba(t.inkRgb, 0.03),
             stroke: rgba(t.inkRgb, 0.16),
-            "stroke-width": "1",
-            "stroke-dasharray": "4 4",
+            "stroke-width": "0.9",
           }),
           h.svgText
             .attrs({
@@ -714,16 +908,17 @@ export const renderInteractiveSequenceCanvas = <Msg>(
               y: String(box.y + 18),
               fill: t.soft,
               "font-family": theme.fonts.mono,
-              "font-size": "10",
-              "font-weight": "700",
-              "letter-spacing": "0.08em",
+              "font-size": "9",
+              "letter-spacing": "0.1em",
             })
             .children(box.label.toUpperCase()),
         ),
       ),
 
+      // Fragment frames behind lifelines/activations
       ...layout.fragments.map((frag) => renderFragmentFrame(h, frag, theme)),
 
+      // Interactive Actors + Lifelines
       ...layout.actors.map((pa) =>
         renderInteractiveActor(
           h,
@@ -738,22 +933,25 @@ export const renderInteractiveSequenceCanvas = <Msg>(
         ),
       ),
 
+      // Activations
       ...layout.activations.map((act) =>
         h.rect.attrs({
           x: String(act.x),
           y: String(act.y),
           width: String(act.width),
           height: String(act.height),
-          rx: "2",
+          rx: "1.5",
           fill: rgba(t.inkRgb, 0.06),
           stroke: t.muted,
-          "stroke-width": "1.2",
+          "stroke-width": "0.9",
           "pointer-events": "none",
         }),
       ),
 
-      ...layout.fragments.map((frag) => renderFragmentGuards(h, frag, theme)),
+      // Fragment guard text above activations
+      ...layout.fragments.map((frag) => renderFragmentGuards(h, frag, theme, fragMask)),
 
+      // Interactive Messages
       ...layout.messages.map((msg) =>
         renderInteractiveMessage(
           h,
@@ -765,6 +963,7 @@ export const renderInteractiveSequenceCanvas = <Msg>(
         ),
       ),
 
+      // Interactive Notes
       ...layout.notes.map((note, i) =>
         renderInteractiveNote(
           h,
@@ -776,6 +975,34 @@ export const renderInteractiveSequenceCanvas = <Msg>(
         ),
       ),
 
+      // Curated Legend footer (matches arc-diagram SVG output)
+      layout.legend !== undefined
+        ? h.g.attr("data-legend", "true").children(
+            h.line.attrs({
+              x1: "48",
+              y1: String(layout.legend.separatorY),
+              x2: String(layout.width - 48),
+              y2: String(layout.legend.separatorY),
+              stroke: rgba(t.inkRgb, 0.1),
+              "stroke-width": "0.8",
+            }),
+            h.svgText
+              .attrs({
+                x: "48",
+                y: String(layout.legend.eyebrowY),
+                fill: t.muted,
+                "font-family": theme.fonts.mono,
+                "font-size": "8.5",
+                "letter-spacing": "0.14em",
+              })
+              .children("LEGEND"),
+            ...layout.legend.items.map((item) =>
+              renderLegendSwatch(h, item, layout.legend!.rowY, theme),
+            ),
+          )
+        : undefined,
+
+      // Live ghost arrow preview when connecting two actors in Arrow tool
       fromActor !== undefined && toActor !== undefined
         ? (() => {
             const previewY = layout.lifelineBottomY - 22;
