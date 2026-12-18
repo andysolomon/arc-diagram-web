@@ -1402,7 +1402,7 @@ export const ArcDiagramApp = Html.component({
           h.span.class("pill-sep"),
           ...SEQUENCE_ARROW_OPS.map((item) =>
             h.button
-              .class("icon-btn", msg.arrow === item.op && "is-active")
+              .class("icon-btn arrow-op-btn", msg.arrow === item.op && "is-active")
               .attr("title", item.label)
               .on("click", Message.MutateArrowOp({ op: item.op }))
               .children(item.op),
@@ -1517,21 +1517,36 @@ export const ArcDiagramApp = Html.component({
     const renderToolSubBar = () => {
       if (!model.renderedInteractive) return undefined;
       if (model.tool === "arrow") {
+        const hintText =
+          model.arrowFromActorId === undefined
+            ? model.isMobile
+              ? "Tap source actor"
+              : "Click source actor"
+            : `From ${model.arrowFromActorId} -> ${model.isMobile ? "tap target" : "click target"}`;
+        if (model.isMobile) {
+          return h.div.class("sub-stack").children(
+            h.div.class("floating-pill hint-banner").children(hintText),
+            h.div.class("floating-pill sub-pill").children(
+              ...SEQUENCE_ARROW_OPS.map((item) =>
+                h.button
+                  .class("icon-btn arrow-op-btn", model.arrowOp === item.op && "is-active")
+                  .attr("title", item.label)
+                  .on("click", Message.SetArrowOp({ op: item.op }))
+                  .children(item.op),
+              ),
+            ),
+          );
+        }
         return h.div.class("floating-pill sub-pill").children(
           ...SEQUENCE_ARROW_OPS.map((item) =>
             h.button
-              .class("icon-btn", model.arrowOp === item.op && "is-active")
+              .class("icon-btn arrow-op-btn", model.arrowOp === item.op && "is-active")
+              .attr("title", item.label)
               .on("click", Message.SetArrowOp({ op: item.op }))
               .children(`${item.shortLabel} ${item.op}`),
           ),
           h.span.class("pill-sep"),
-          h.span
-            .class("hint-banner")
-            .children(
-              model.arrowFromActorId === undefined
-                ? "Click source actor"
-                : `From ${model.arrowFromActorId} -> click target`,
-            ),
+          h.span.class("hint-banner").children(hintText),
         );
       }
       if (model.tool === "fragment") {

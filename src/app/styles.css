@@ -153,8 +153,17 @@ body,
   font-size: 12.5px;
   font-weight: 500;
   cursor: pointer;
+  flex-shrink: 0;
   transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
   white-space: nowrap;
+}
+
+.arrow-op-btn {
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-size: 12px;
+  font-variant-ligatures: none;
+  font-feature-settings: "liga" 0, "calt" 0;
+  letter-spacing: -0.02em;
 }
 
 .icon-btn:hover:not(:disabled) {
@@ -578,19 +587,36 @@ body,
 }
 
 .sub-pill {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
   height: auto;
   min-height: 38px;
   padding: 4px 8px;
   gap: 5px;
   border-radius: 11px;
   flex-wrap: nowrap;
+  width: max-content;
   max-width: 100%;
   overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
   scrollbar-width: none;
+}
+
+.sub-pill > * {
+  flex-shrink: 0;
 }
 
 .sub-pill::-webkit-scrollbar {
   display: none;
+}
+
+.sub-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
 }
 
 .inline-label-input {
@@ -604,6 +630,7 @@ body,
   font-family: inherit;
   font-size: 12px;
   outline: none;
+  flex-shrink: 0;
 }
 
 .inline-label-input:focus {
@@ -621,6 +648,7 @@ body,
   font-size: 11px;
   outline: none;
   cursor: pointer;
+  flex-shrink: 0;
 }
 
 .hint-banner {
@@ -628,6 +656,8 @@ body,
   color: var(--ui-muted);
   padding: 5px 11px;
   height: auto;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .hint-banner strong {
@@ -987,6 +1017,7 @@ body,
   justify-content: center;
   gap: 6px;
   height: 36px;
+  padding: 0 8px;
   border-radius: 7px;
   border: none;
   background: transparent;
@@ -994,6 +1025,7 @@ body,
   font-family: inherit;
   font-size: 13.5px;
   font-weight: 600;
+  white-space: nowrap;
   cursor: pointer;
 }
 
@@ -1174,6 +1206,8 @@ body,
   font-family: "JetBrains Mono", ui-monospace, monospace;
   font-size: 12.5px;
   font-weight: 500;
+  font-variant-ligatures: none;
+  font-feature-settings: "liga" 0, "calt" 0;
   white-space: nowrap;
   cursor: pointer;
   flex-shrink: 0;
@@ -1184,7 +1218,7 @@ body,
   border-color: var(--ui-accent);
 }
 
-/* Mobile bottom-sheet popover */
+/* Mobile bottom-sheet popover & touch sizing */
 @media (max-width: 768px) {
   .popover-top-right,
   .popover-examples {
@@ -1196,9 +1230,42 @@ body,
     max-height: 70dvh;
   }
 
-  .inline-label-input {
-    width: 136px;
+  .example-search {
+    font-size: 16px;
+    height: 40px;
+  }
+
+  .menu-item {
+    height: 42px;
     font-size: 14px;
-    height: 34px;
+  }
+
+  .sub-pill {
+    padding: 5px 6px;
+    gap: 4px;
+  }
+
+  .sub-pill .icon-btn {
+    height: 36px;
+    min-width: 36px;
+    padding: 0 9px;
+  }
+
+  .sub-pill .arrow-op-btn {
+    min-width: 48px;
+    padding: 0 10px;
+    font-size: 13px;
+  }
+
+  .inline-label-input {
+    width: 144px;
+    font-size: 16px;
+    height: 36px;
+  }
+
+  .role-select {
+    height: 36px;
+    font-size: 13px;
+    padding: 0 8px;
   }
 }
