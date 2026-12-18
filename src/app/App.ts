@@ -157,6 +157,61 @@ const VALID_RESIZE_HANDLES: ReadonlySet<string> = new Set([
   "w",
 ]);
 
+const detectNearestHandleCandidate = (
+  stageEl: HTMLElement,
+  clientX: number,
+  clientY: number,
+  maxRadiusPx: number,
+): DragCandidate | undefined => {
+  let best: DragCandidate | undefined = undefined;
+  let bestDist = maxRadiusPx;
+
+  const resizeNodes = stageEl.querySelectorAll("[data-resize-handle]");
+  for (const node of resizeNodes) {
+    const handle = node.getAttribute("data-resize-handle");
+    const boxIdx = Number(node.getAttribute("data-resize-box"));
+    if (
+      handle === null ||
+      !VALID_RESIZE_HANDLES.has(handle) ||
+      !Number.isInteger(boxIdx) ||
+      boxIdx < 0
+    ) {
+      continue;
+    }
+    const shape = node.querySelector(".ia-resize-shape") ?? node;
+    const rect = shape.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) continue;
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    const dist = Math.hypot(clientX - cx, clientY - cy);
+    if (dist <= bestDist) {
+      bestDist = dist;
+      best = { kind: "box-resize", boxIndex: boxIdx, handle: handle as BoxResizeHandle };
+    }
+  }
+
+  const endpointNodes = stageEl.querySelectorAll("[data-drag-handle]");
+  for (const node of endpointNodes) {
+    const end = node.getAttribute("data-drag-handle");
+    const msgIdx = Number(node.getAttribute("data-message-index"));
+    if ((end !== "from" && end !== "to") || !Number.isInteger(msgIdx) || msgIdx <= 0) {
+      continue;
+    }
+    const dot = node.querySelector(".ia-handle-dot") ?? node;
+    const rect = dot.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) continue;
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    const dist = Math.hypot(clientX - cx, clientY - cy);
+    if (dist <= bestDist) {
+      bestDist = dist;
+      best = { kind: "endpoint", messageIndex: msgIdx, end };
+    }
+  }
+
+  return best;
+};
+
 const detectDragCandidate = (target: EventTarget | null): DragCandidate | undefined => {
   if (!(target instanceof Element)) return undefined;
   const resizeEl = target.closest("[data-resize-handle]");
@@ -252,6 +307,18 @@ const CanvasViewportGestures = Mount.makeStream(
         let isNote = initialArgs.isNoteTool;
         let spaceDown = false;
         let suppressNextClickUntil = 0;
+
+        const getToolState = () => {
+          const svg = el.querySelector("svg.ia-svg");
+          if (svg !== null) {
+            return {
+              hand: svg.classList.contains("tool-hand"),
+              select: svg.classList.contains("tool-select"),
+              note: svg.classList.contains("tool-note"),
+            };
+          }
+          return { hand: isHand, select: isSelect, note: isNote };
+        };
 
         yield* Effect.forkScoped(
           Stream.runForEach(changes, (next) =>
@@ -393,7 +460,12 @@ const CanvasViewportGestures = Mount.makeStream(
                 touch1StartY = t0.clientY;
                 touch1PrevX = t0.clientX;
                 touch1PrevY = t0.clientY;
-                touchDragCandidate = isSelect ? detectDragCandidate(target) : undefined;
+                const tools = getToolState();
+                // Screen-space 34px grab radius ensures handles are effortless to grab at any zoom
+                touchDragCandidate = tools.select
+                  ? (detectNearestHandleCandidate(el, t0.clientX, t0.clientY, 34) ??
+                    detectDragCandidate(target))
+                  : undefined;
                 touchDragLocked =
                   touchDragCandidate?.kind === "endpoint" ||
                   touchDragCandidate?.kind === "box-resize";
@@ -435,6 +507,7 @@ const CanvasViewportGestures = Mount.makeStream(
                 const totalDx = t0.clientX - touch1StartX;
                 const totalDy = t0.clientY - touch1StartY;
                 const distFromStart = Math.hypot(totalDx, totalDy);
+                const tools = getToolState();
 
                 if (touchDragLocked && touchDragCandidate !== undefined) {
                   ev.preventDefault();
@@ -447,10 +520,10 @@ const CanvasViewportGestures = Mount.makeStream(
                 if (!touch1Moved && touchDragCandidate !== undefined) {
                   const wantsActor =
                     touchDragCandidate.kind === "actor" &&
-                    Math.abs(totalDx) > Math.abs(totalDy) * 1.1;
+                    Math.abs(totalDx) > Math.abs(totalDy) * 0.85;
                   const wantsMsg =
                     touchDragCandidate.kind === "message" &&
-                    Math.abs(totalDy) > Math.abs(totalDx) * 1.1;
+                    Math.abs(totalDy) > Math.abs(totalDx) * 0.85;
                   const wantsNote = touchDragCandidate.kind === "note";
                   if (wantsActor || wantsMsg || wantsNote) {
                     touchDragLocked = true;
@@ -464,6 +537,14 @@ const CanvasViewportGestures = Mount.makeStream(
 
                 touch1Moved = true;
                 ev.preventDefault();
+
+                // tldraw model: on interactive diagrams, 1-finger pan is ONLY active in Hand tool
+                // (2-finger always pans/zooms). On non-interactive fallback diagrams, 1-finger pan stays enabled.
+                const isInteractiveCanvas = el.querySelector("svg.ia-svg") !== null;
+                if (isInteractiveCanvas && !tools.hand) {
+                  return;
+                }
+
                 Queue.offerUnsafe(queue, {
                   _tag: "Camera",
                   scaleFactor: 1,
@@ -523,8 +604,11 @@ const CanvasViewportGestures = Mount.makeStream(
               mousePrevY = ev.clientY;
               mousePanDragged = false;
 
-              if (leftClick && isSelect && !spaceDown && !isHand) {
-                const cand = detectDragCandidate(ev.target);
+              const tools = getToolState();
+              if (leftClick && tools.select && !spaceDown && !tools.hand) {
+                const cand =
+                  detectNearestHandleCandidate(el, ev.clientX, ev.clientY, 14) ??
+                  detectDragCandidate(ev.target);
                 if (cand !== undefined) {
                   mouseDragCandidate = cand;
                   if (cand.kind === "endpoint" || cand.kind === "box-resize") {
@@ -543,11 +627,9 @@ const CanvasViewportGestures = Mount.makeStream(
                 }
               }
 
-              const canPan =
-                middleClick ||
-                isHand ||
-                spaceDown ||
-                (leftClick && !isInteractiveDiagramTarget(ev.target));
+              // tldraw model: mouse pan via Hand tool, Space+drag, or middle-click (or on non-interactive fallback diagrams)
+              const isInteractiveCanvas = el.querySelector("svg.ia-svg") !== null;
+              const canPan = middleClick || tools.hand || spaceDown || (!isInteractiveCanvas && leftClick);
               if (!canPan) return;
               if (middleClick) ev.preventDefault();
               mouseMode = "pan";

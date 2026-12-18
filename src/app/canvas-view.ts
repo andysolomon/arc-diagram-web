@@ -1158,35 +1158,35 @@ export const renderInteractiveSequenceCanvas = <Msg>(
                   h.circle.attrs({
                     cx: String(hx),
                     cy: String(hy),
-                    r: "14",
+                    r: "18",
                     fill: "transparent",
                   }),
                   h.rect.class("ia-resize-shape").attrs({
-                    x: String(hx - 4.5),
-                    y: String(hy - 4.5),
-                    width: "9",
-                    height: "9",
-                    rx: "2",
+                    x: String(hx - 5),
+                    y: String(hy - 5),
+                    width: "10",
+                    height: "10",
+                    rx: "2.5",
                     fill: t.paper,
                     stroke: activeResize?.handle === dir ? t.accent : t.link,
-                    "stroke-width": "1.8",
+                    "stroke-width": "2",
                   }),
                 );
 
             const edgeHandle = (dir: "n" | "s" | "e" | "w", hx: number, hy: number) => {
               const horiz = dir === "n" || dir === "s";
-              const w = horiz ? 20 : 6;
-              const ht = horiz ? 6 : 20;
+              const w = horiz ? 24 : 7;
+              const ht = horiz ? 7 : 24;
               return h.g
                 .class(`ia-resize-handle ia-resize-${dir}`)
                 .attr("data-resize-box", String(boxIndex))
                 .attr("data-resize-handle", dir)
                 .children(
                   h.rect.attrs({
-                    x: String(hx - (horiz ? 18 : 12)),
-                    y: String(hy - (horiz ? 12 : 18)),
-                    width: String(horiz ? 36 : 24),
-                    height: String(horiz ? 24 : 36),
+                    x: String(hx - (horiz ? 22 : 16)),
+                    y: String(hy - (horiz ? 16 : 22)),
+                    width: String(horiz ? 44 : 32),
+                    height: String(horiz ? 32 : 44),
                     fill: "transparent",
                   }),
                   h.rect.class("ia-resize-shape").attrs({
@@ -1194,10 +1194,10 @@ export const renderInteractiveSequenceCanvas = <Msg>(
                     y: String(hy - ht / 2),
                     width: String(w),
                     height: String(ht),
-                    rx: "3",
+                    rx: "3.5",
                     fill: t.paper,
                     stroke: activeResize?.handle === dir ? t.accent : t.link,
-                    "stroke-width": "1.7",
+                    "stroke-width": "1.8",
                   }),
                 );
             };
