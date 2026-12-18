@@ -32,7 +32,12 @@ const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 
 const walkFiles = (dir: string, out: Array<string> = []): Array<string> => {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (entry.name === "node_modules" || entry.name === "dist" || entry.name === ".git") {
+    if (
+      entry.name === "node_modules" ||
+      entry.name === "dist" ||
+      entry.name === ".alchemy" ||
+      entry.name === ".git"
+    ) {
       continue;
     }
     const full = path.join(dir, entry.name);
