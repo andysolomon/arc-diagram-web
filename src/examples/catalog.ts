@@ -152,7 +152,7 @@ export const DIAGRAM_EXAMPLES: ReadonlyArray<DiagramExample> = [
     id: "flowchart-ingest",
     name: "Event ingest & DLQ",
     typeLabel: "Flowchart",
-    interactive: false,
+    interactive: true,
     description: "Flowchart with decision gates, retries, and dead-letter queue",
     source: `flowchart LR
   Client([Webhook Producer]) --> Edge[Edge Gateway]
@@ -171,7 +171,7 @@ export const DIAGRAM_EXAMPLES: ReadonlyArray<DiagramExample> = [
     id: "state-deployment",
     name: "Deploy pipeline state",
     typeLabel: "State",
-    interactive: false,
+    interactive: true,
     description: "State machine for canary rollout and automated rollback",
     source: `stateDiagram-v2
   [*] --> Queued

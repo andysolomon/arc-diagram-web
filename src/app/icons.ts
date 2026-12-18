@@ -221,3 +221,8 @@ export const GridIcon = svgIcon(14, (h) => [
   h.circle.attrs({ cx: "12", cy: "19", r: "1", fill: "currentColor" }),
   h.circle.attrs({ cx: "19", cy: "19", r: "1", fill: "currentColor" }),
 ]);
+
+export const LinkIcon = svgIcon(15, (h) => [
+  h.path.attr("d", "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"),
+  h.path.attr("d", "M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"),
+]);

@@ -22,7 +22,9 @@ export type CanvasSelection =
   | { readonly _tag: "Message"; readonly messageIndex: number }
   | { readonly _tag: "Note"; readonly noteIndex: number }
   | { readonly _tag: "Box"; readonly boxIndex: number }
-  | { readonly _tag: "Fragment"; readonly fragmentIndex: number };
+  | { readonly _tag: "Fragment"; readonly fragmentIndex: number }
+  | { readonly _tag: "GraphNode"; readonly nodeId: string }
+  | { readonly _tag: "GraphEdge"; readonly edgeIndex: number };
 
 export interface ArrowDraftState {
   readonly fromActorId: string;
@@ -72,6 +74,20 @@ export type ActiveCanvasDrag =
       readonly width: number;
       readonly height: number;
       readonly memberIds: ReadonlyArray<string>;
+    }
+  | {
+      readonly _tag: "GraphNode";
+      readonly nodeId: string;
+      readonly x: number;
+      readonly y: number;
+    }
+  | {
+      readonly _tag: "GraphEdgeEndpoint";
+      readonly edgeIndex: number;
+      readonly end: "from" | "to";
+      readonly svgX: number;
+      readonly svgY: number;
+      readonly snapNodeId: string | undefined;
     };
 
 export interface SequenceCanvasCallbacks<Msg> {

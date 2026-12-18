@@ -78,8 +78,10 @@ test("all 14 examples parse and render cleanly in arc dark mode", async () => {
       !/var\(--_/.test(rendered.svg),
       `${ex.id} should not contain unresolved Mermaid internal var(--_...) CSS variables`,
     );
-    if (ex.interactive) {
+    if (ex.typeLabel === "Sequence") {
       assert.equal(rendered.kind, "sequence", `${ex.id} should use curated sequence renderer`);
+    } else if (ex.typeLabel === "Flowchart" || ex.typeLabel === "State") {
+      assert.equal(rendered.kind, "graph", `${ex.id} should use curated interactive graph renderer`);
     } else {
       assert.equal(rendered.kind, "fallback", `${ex.id} should use mermaid fallback renderer`);
     }

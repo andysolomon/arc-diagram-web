@@ -2,6 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { Effect } from "effect";
 import {
+  decodeStateFromHash,
+  encodeStateToHash,
+} from "../src/app/persistence.ts";
+import {
   addActor,
   clearBoxBounds,
   deleteActor,
@@ -34,6 +38,20 @@ import {
   unwrapBox,
   unwrapFragment,
 } from "../src/engine/bidirectional.ts";
+import {
+  addGraphNode,
+  clearGraphNodePositions,
+  deleteGraphEdge,
+  deleteGraphNode,
+  insertGraphEdge,
+  renameGraphEdge,
+  renameGraphNode,
+  retargetGraphEdgeEndpoint,
+  reverseGraphEdge,
+  setGraphEdgeStyle,
+  setGraphNodePosition,
+  setGraphNodeShape,
+} from "../src/engine/graph-bidirectional.ts";
 import { prepareMermaid } from "../src/engine/parser/mermaid.ts";
 import { buildExportArtifacts, renderLiveDiagram } from "../src/engine/pipeline.ts";
 import { DIAGRAM_EXAMPLES } from "../src/examples/catalog.ts";
@@ -185,7 +203,7 @@ const assertCanvasDiagramMermaidInSync = async (source: string, stepLabel: strin
 };
 
 test("sync invariant: every interactive sequence example starts 100% synced", async () => {
-  for (const ex of DIAGRAM_EXAMPLES.filter((e) => e.interactive)) {
+  for (const ex of DIAGRAM_EXAMPLES.filter((e) => e.typeLabel === "Sequence")) {
     await assertCanvasDiagramMermaidInSync(ex.source, `example:${ex.id}`);
   }
 });
@@ -377,4 +395,166 @@ test("sync invariant: full chain of canvas mutations stays 100% synced with Merm
   // Deleting an actor referenced in messages/notes/activations stays valid and synced
   src = deleteActor(src, added.actorId);
   await assertCanvasDiagramMermaidInSync(src, "deleteActor");
+});
+
+test("persistence: shareable URL hash encodes and decodes diagram + theme losslessly", () => {
+  const sample = {
+    source: `flowchart LR\n  A[Client → Edge] --> B[(Postgres)]`,
+    activeExampleId: "flowchart-ingest",
+    theme: "cobalt" as const,
+    polarity: "dark" as const,
+    dots: true,
+    showLegend: false,
+  };
+  const hash = encodeStateToHash(sample);
+  assert.ok(hash.startsWith("#arc=v1."));
+  const decoded = decodeStateFromHash(hash);
+  assert.deepEqual(decoded, sample);
+  assert.equal(decodeStateFromHash("#arc=v1.not-valid-base64!!!"), undefined);
+  assert.equal(decodeStateFromHash("#other"), undefined);
+});
+
+const assertGraphDiagramMermaidInSync = async (
+  source: string,
+  expectedKind: "flowchart" | "state",
+  stepLabel: string,
+) => {
+  // 1. Standard Mermaid v13 parse check
+  const prepared = await Effect.runPromise(prepareMermaid(source));
+  assert.ok(prepared.diagramType.length > 0, `[${stepLabel}] Mermaid must parse cleanly`);
+
+  // 2. Curated Graph render check
+  const rendered = await Effect.runPromise(
+    renderLiveDiagram(source, { theme: "arc", mode: "dark", dots: true }),
+  );
+  assert.equal(rendered.kind, "graph", `[${stepLabel}] Expected curated interactive graph renderer`);
+  assert.equal(rendered.model.kind, expectedKind, `[${stepLabel}] Expected graph kind ${expectedKind}`);
+
+  // 3. Layout node & edge count sync with parsed model
+  assert.equal(
+    rendered.layout.nodes.length,
+    rendered.model.nodes.length,
+    `[${stepLabel}] Canvas node count must match parsed graph model`,
+  );
+  assert.equal(
+    rendered.layout.edges.length,
+    rendered.model.edges.length,
+    `[${stepLabel}] Canvas edge count must match parsed graph model`,
+  );
+
+  // 4. Every edge references valid existing nodes
+  const nodeIds = new Set(rendered.model.nodes.map((n) => n.id));
+  for (const e of rendered.model.edges) {
+    assert.ok(nodeIds.has(e.from), `[${stepLabel}] Edge ${e.index} from=${e.from} missing node`);
+    assert.ok(nodeIds.has(e.to), `[${stepLabel}] Edge ${e.index} to=${e.to} missing node`);
+  }
+
+  return rendered;
+};
+
+test("sync invariant: Flowchart direct canvas mutations stay 100% synced with Mermaid and layout", async () => {
+  const flow = DIAGRAM_EXAMPLES.find((e) => e.id === "flowchart-ingest")!;
+  let src = flow.source;
+  const r0 = await assertGraphDiagramMermaidInSync(src, "flowchart", "initial flowchart");
+  assert.ok(r0.model.nodes.length >= 8);
+
+  const added = addGraphNode(src);
+  src = added.source;
+  const r1 = await assertGraphDiagramMermaidInSync(src, "flowchart", "addGraphNode");
+  assert.ok(r1.model.nodes.some((n) => n.id === added.nodeId));
+
+  src = renameGraphNode(src, added.nodeId, "Alert PagerDuty");
+  const r2 = await assertGraphDiagramMermaidInSync(src, "flowchart", "renameGraphNode");
+  assert.equal(
+    r2.model.nodes.find((n) => n.id === added.nodeId)?.label,
+    "Alert PagerDuty",
+  );
+
+  src = setGraphNodeShape(src, added.nodeId, "diamond");
+  const r3 = await assertGraphDiagramMermaidInSync(src, "flowchart", "setGraphNodeShape");
+  assert.equal(r3.model.nodes.find((n) => n.id === added.nodeId)?.shape, "diamond");
+
+  src = setGraphNodePosition(src, added.nodeId, 420, 180);
+  const r4 = await assertGraphDiagramMermaidInSync(src, "flowchart", "setGraphNodePosition");
+  assert.equal(r4.layout.hasCustomLayout, true);
+  assert.equal(r4.layout.nodes.find((n) => n.node.id === added.nodeId)?.x, 420);
+
+  const edgeAdded = insertGraphEdge(src, "DLQ", added.nodeId, "-.->", "alert");
+  src = edgeAdded.source;
+  await assertGraphDiagramMermaidInSync(src, "flowchart", "insertGraphEdge");
+
+  src = renameGraphEdge(src, edgeAdded.insertedIndex, "page_oncall");
+  const r5 = await assertGraphDiagramMermaidInSync(src, "flowchart", "renameGraphEdge");
+  assert.equal(
+    r5.model.edges.find((e) => e.index === edgeAdded.insertedIndex)?.label,
+    "page_oncall",
+  );
+
+  src = setGraphEdgeStyle(src, edgeAdded.insertedIndex, "==>");
+  const r6 = await assertGraphDiagramMermaidInSync(src, "flowchart", "setGraphEdgeStyle");
+  assert.equal(r6.model.edges.find((e) => e.index === edgeAdded.insertedIndex)?.style, "==>");
+
+  src = retargetGraphEdgeEndpoint(src, edgeAdded.insertedIndex, "from", "Reject");
+  const r7 = await assertGraphDiagramMermaidInSync(src, "flowchart", "retargetGraphEdgeEndpoint");
+  assert.equal(r7.model.edges.find((e) => e.index === edgeAdded.insertedIndex)?.from, "Reject");
+
+  src = reverseGraphEdge(src, edgeAdded.insertedIndex);
+  const r8 = await assertGraphDiagramMermaidInSync(src, "flowchart", "reverseGraphEdge");
+  assert.equal(r8.model.edges.find((e) => e.index === edgeAdded.insertedIndex)?.to, "Reject");
+
+  src = deleteGraphEdge(src, edgeAdded.insertedIndex);
+  await assertGraphDiagramMermaidInSync(src, "flowchart", "deleteGraphEdge");
+
+  src = deleteGraphNode(src, added.nodeId);
+  const r9 = await assertGraphDiagramMermaidInSync(src, "flowchart", "deleteGraphNode");
+  assert.ok(!r9.model.nodes.some((n) => n.id === added.nodeId));
+
+  src = clearGraphNodePositions(src);
+  const r10 = await assertGraphDiagramMermaidInSync(src, "flowchart", "clearGraphNodePositions");
+  assert.equal(r10.layout.hasCustomLayout, false);
+});
+
+test("sync invariant: State diagram direct canvas mutations stay 100% synced with Mermaid and layout", async () => {
+  const st = DIAGRAM_EXAMPLES.find((e) => e.id === "state-deployment")!;
+  let src = st.source;
+  await assertGraphDiagramMermaidInSync(src, "state", "initial stateDiagram-v2");
+
+  const added = addGraphNode(src);
+  src = added.source;
+  const r1 = await assertGraphDiagramMermaidInSync(src, "state", "addStateNode");
+  assert.ok(r1.model.nodes.some((n) => n.id === added.nodeId));
+
+  src = renameGraphNode(src, added.nodeId, "Draining Traffic");
+  const r2 = await assertGraphDiagramMermaidInSync(src, "state", "renameStateNode");
+  assert.equal(
+    r2.model.nodes.find((n) => n.id === added.nodeId)?.label,
+    "Draining Traffic",
+  );
+
+  src = setGraphNodePosition(src, "Canary", 260, 220);
+  const r3 = await assertGraphDiagramMermaidInSync(src, "state", "dragStateNode");
+  assert.equal(r3.layout.nodes.find((n) => n.node.id === "Canary")?.x, 260);
+
+  const edgeAdded = insertGraphEdge(src, "Live", added.nodeId, "-->", "drain_requested");
+  src = edgeAdded.source;
+  await assertGraphDiagramMermaidInSync(src, "state", "insertStateTransition");
+
+  src = renameGraphEdge(src, edgeAdded.insertedIndex, "graceful_drain");
+  const r4 = await assertGraphDiagramMermaidInSync(src, "state", "renameStateTransition");
+  assert.equal(
+    r4.model.edges.find((e) => e.index === edgeAdded.insertedIndex)?.label,
+    "graceful_drain",
+  );
+
+  src = retargetGraphEdgeEndpoint(src, edgeAdded.insertedIndex, "from", "Promoting");
+  await assertGraphDiagramMermaidInSync(src, "state", "retargetStateTransition");
+
+  src = reverseGraphEdge(src, edgeAdded.insertedIndex);
+  await assertGraphDiagramMermaidInSync(src, "state", "reverseStateTransition");
+
+  src = deleteGraphEdge(src, edgeAdded.insertedIndex);
+  await assertGraphDiagramMermaidInSync(src, "state", "deleteStateTransition");
+
+  src = deleteGraphNode(src, added.nodeId);
+  await assertGraphDiagramMermaidInSync(src, "state", "deleteStateNode");
 });

@@ -1,4 +1,8 @@
 import { Effect } from "effect";
+import { layoutGraphDiagram, type GraphLayout } from "./diagrams/graph/layout.ts";
+import type { GraphDiagramModel } from "./diagrams/graph/model.ts";
+import { parseGraphModel } from "./diagrams/graph/parse.ts";
+import { renderGraphSvgString } from "./diagrams/graph/svg.ts";
 import { buildSequenceMxFile } from "./diagrams/sequence/drawio.ts";
 import { layoutSequenceDiagram, type SequenceLayout } from "./diagrams/sequence/layout.ts";
 import type { SequenceDiagramModel } from "./diagrams/sequence/model.ts";
@@ -42,6 +46,19 @@ export interface RenderedSequenceResult {
   readonly warnings: ReadonlyArray<string>;
 }
 
+export interface RenderedGraphResult {
+  readonly kind: "graph";
+  readonly diagramType: string;
+  readonly renderer: "curated";
+  readonly theme: ResolvedTheme;
+  readonly model: GraphDiagramModel;
+  readonly layout: GraphLayout;
+  readonly svg: string;
+  readonly width: number;
+  readonly height: number;
+  readonly warnings: ReadonlyArray<string>;
+}
+
 export interface RenderedFallbackResult {
   readonly kind: "fallback";
   readonly diagramType: string;
@@ -53,7 +70,10 @@ export interface RenderedFallbackResult {
   readonly warnings: ReadonlyArray<string>;
 }
 
-export type RenderedDiagram = RenderedSequenceResult | RenderedFallbackResult;
+export type RenderedDiagram =
+  | RenderedSequenceResult
+  | RenderedGraphResult
+  | RenderedFallbackResult;
 
 /**
  * Live browser rendering pipeline:
@@ -95,6 +115,38 @@ export const renderLiveDiagram = (
           height: layout.height,
           warnings: prepared.warnings,
         } satisfies RenderedSequenceResult;
+      }
+    }
+
+    if (
+      prepared.diagramType === "flowchart" ||
+      prepared.diagramType === "flowchart-v2" ||
+      prepared.diagramType === "flowchart-elk" ||
+      prepared.diagramType === "state" ||
+      prepared.diagramType === "stateDiagram"
+    ) {
+      const graphModel = parseGraphModel(source, prepared.annotations);
+      if (graphModel !== undefined) {
+        const graphLayout = layoutGraphDiagram(graphModel);
+        const svg = renderGraphSvgString({
+          model: graphModel,
+          layout: graphLayout,
+          theme,
+          dots: options.dots,
+          mermaidSource: prepared.source,
+        });
+        return {
+          kind: "graph",
+          diagramType: prepared.diagramType,
+          renderer: "curated",
+          theme,
+          model: graphModel,
+          layout: graphLayout,
+          svg,
+          width: graphLayout.width,
+          height: graphLayout.height,
+          warnings: prepared.warnings,
+        } satisfies RenderedGraphResult;
       }
     }
 
@@ -165,6 +217,43 @@ export const buildExportArtifacts = (
           dots: options.dots,
           mermaidSource: source,
         },
+      });
+
+      return {
+        svg: rendered.svg,
+        autoSvg,
+        drawioSvg,
+        html,
+        width: rendered.width,
+        height: rendered.height,
+      };
+    }
+
+    if (rendered.kind === "graph") {
+      const autoSvg = renderGraphSvgString({
+        model: rendered.model,
+        layout: rendered.layout,
+        theme: lightTheme,
+        adaptiveDarkTheme: darkTheme,
+        dots: options.dots,
+        mermaidSource: source,
+      });
+      const mxfile = buildFallbackMxFile({
+        title: rendered.model.title,
+        width: rendered.width,
+        height: rendered.height,
+        mermaidSource: source,
+        theme: rendered.theme,
+      });
+      const drawioSvg = yield* embedDrawioContent(rendered.svg, mxfile);
+      const html = yield* renderDiagramHtml({
+        title: rendered.model.title,
+        eyebrow: `${rendered.theme.label.toUpperCase()} · ${rendered.model.kind.toUpperCase()}`,
+        theme: rendered.theme,
+        framed: true,
+        engine: "mermaid-fallback",
+        mermaidSource: source,
+        fallbackSvg: rendered.svg,
       });
 
       return {

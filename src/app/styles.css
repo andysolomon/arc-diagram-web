@@ -136,12 +136,27 @@ body,
 .ia-svg.tool-hand .ia-message,
 .ia-svg.tool-hand .ia-note,
 .ia-svg.tool-hand .ia-box,
-.ia-svg.tool-hand .ia-fragment {
+.ia-svg.tool-hand .ia-fragment,
+.ia-svg.tool-hand .ia-graph-node,
+.ia-svg.tool-hand .ia-graph-edge {
   cursor: grab;
 }
 
+.ia-graph-node {
+  cursor: grab;
+}
+
+.ia-graph-node:active {
+  cursor: grabbing;
+}
+
+.ia-graph-edge {
+  cursor: pointer;
+}
+
 .ia-svg.tool-arrow .ia-actor-card,
-.ia-svg.tool-arrow .ia-lifeline-hit {
+.ia-svg.tool-arrow .ia-lifeline-hit,
+.ia-svg.tool-arrow .ia-graph-node {
   cursor: crosshair;
 }
 
