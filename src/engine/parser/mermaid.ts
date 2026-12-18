@@ -1,7 +1,7 @@
 import { Effect } from "effect";
 import { createMermaid, type Prepared, type RenderResult } from "mermaid";
 import { DiagramRenderError, MermaidParseError } from "../errors.ts";
-import { toMermaidThemeVariables, type ResolvedTheme } from "../themes.ts";
+import { rgba, toMermaidThemeVariables, type ResolvedTheme } from "../themes.ts";
 import { extractArcAnnotations, type ArcAnnotations } from "./annotations.ts";
 
 export interface PreparedMermaidDiagram {
@@ -132,15 +132,38 @@ export const renderMermaidFallback = (
 
 const resolveMermaidCssVars = (svg: string, theme: ResolvedTheme): string => {
   const t = theme.tokens;
+  const isDark = theme.mode === "dark";
+  const softBand = rgba(t.inkRgb, isDark ? 0.05 : 0.04);
+  const altBand = rgba(t.inkRgb, isDark ? 0.025 : 0.02);
+  const accentSoft = rgba(t.accentRgb, isDark ? 0.22 : 0.16);
+  const pie1 = t.accent;
+  const pie2 = t.link;
+  const pie3 = isDark ? "#2dd4bf" : "#0d9488";
+  const pie4 = isDark ? "#f59e0b" : "#d97706";
+
   const fallbacks: Record<string, string> = {
+    // Shared typography & stroke
     "--_ff": theme.fonts.sans,
     "--_fs": "13px",
-    "--_mb": t.backendFill,
-    "--_nb": t.muted,
-    "--_nt": t.ink,
     "--_sw": "1.2px",
     "--_l": t.muted,
     "--_ah": t.muted,
+    "--_tx": t.ink,
+    "--_tc": t.ink,
+    "--_bg": t.paper,
+    "--_fg": t.ink,
+    "--_ac": t.accent,
+    "--_p": t.backendFill,
+    "--_s": t.paper2,
+    "--_t": t.paper,
+    "--_pb": t.muted,
+    "--_pt": t.ink,
+    "--_st": t.ink,
+
+    // Flowchart & Class
+    "--_mb": t.backendFill,
+    "--_nb": t.muted,
+    "--_nt": t.ink,
     "--_cb": t.paper2,
     "--_cs": t.ruleSolid,
     "--_ct": t.ink,
@@ -149,6 +172,84 @@ const resolveMermaidCssVars = (svg: string, theme: ResolvedTheme): string => {
     "--_feb": t.paper2,
     "--_fel": t.ink,
     "--_et": t.muted,
+
+    // State Diagram
+    "--_sbg": t.backendFill,
+    "--_stx": t.ink,
+    "--_seb": t.paper2,
+    "--_tlc": t.ink,
+    "--_trc": t.muted,
+
+    // ER Diagram
+    "--_ro": t.paper2,
+    "--_re": t.backendFill,
+    "--_eot": t.ink,
+    "--_eet": t.ink,
+    "--_eel": t.paper2,
+    "--_eec": t.ink,
+    "--_emf": t.paper,
+
+    // Git Graph
+    "--_glb": t.paper2,
+    "--_gcc": t.ink,
+    "--_gcs": "10px",
+    "--_gtk": accentSoft,
+    "--_gtr": t.accent,
+    "--_gtc": t.ink,
+    "--_gts": "10px",
+
+    // Gantt
+    "--_ggc": t.ruleSolid,
+    "--_gb0": softBand,
+    "--_gb1": altBand,
+    "--_gb2": softBand,
+    "--_gdb": t.paper2,
+    "--_gdo": t.ruleSolid,
+    "--_gab": accentSoft,
+    "--_gao": t.accent,
+    "--_gtb": t.backendFill,
+    "--_gto": t.link,
+    "--_gtd": t.ink,
+    "--_gtt": t.ink,
+    "--_gtx": t.ink,
+    "--_gdl": t.accent,
+
+    // User Journey
+    "--_jf0": t.backendFill,
+    "--_jf1": t.paper2,
+    "--_jfc": isDark ? "#fbbf24" : "#f59e0b",
+
+    // Pie Chart
+    "--_pi1": pie1,
+    "--_pi2": pie2,
+    "--_pi3": pie3,
+    "--_pi4": pie4,
+    "--_pkc": t.paper,
+    "--_poc": t.ruleSolid,
+    "--_psc": "#ffffff",
+    "--_ptc": t.ink,
+    "--_plc": t.ink,
+
+    // Quadrant Chart
+    "--_cvi": t.backendFill,
+    "--_cvt": t.ink,
+    "--_q1f": rgba(t.accentRgb, isDark ? 0.14 : 0.1),
+    "--_q2f": softBand,
+    "--_q3f": altBand,
+    "--_q4f": rgba(t.inkRgb, isDark ? 0.04 : 0.03),
+    "--_q1t": t.accent,
+    "--_q2t": t.muted,
+    "--_q3t": t.muted,
+    "--_q4t": t.muted,
+    "--_qeb": t.ruleSolid,
+    "--_qib": rgba(t.inkRgb, 0.18),
+    "--_qpf": t.accent,
+    "--_qpt": t.ink,
+    "--_qxt": t.muted,
+    "--_qyt": t.muted,
+    "--_qtf": t.ink,
+
+    // Sequence (fallback)
     "--_ab": t.backendFill,
     "--_as": t.ink,
     "--_at": t.ink,
@@ -161,13 +262,10 @@ const resolveMermaidCssVars = (svg: string, theme: ResolvedTheme): string => {
     "--_noteb": t.paper2,
     "--_notes": t.ruleSolid,
     "--_notet": t.ink,
-    "--_bg": t.paper,
-    "--_fg": t.ink,
-    "--_tc": t.ink,
-    "--_ac": t.accent,
   };
 
   // Extract concrete fallback values declared in Mermaid's root style="--_x:var(--mermaid-y, #hex)"
+  // Only fill entries we haven't already themed explicitly above.
   const styleMatch = /<svg\b[^>]*\bstyle="([^"]*)"/i.exec(svg);
   if (styleMatch !== null && styleMatch[1] !== undefined) {
     const declPattern = /(--_[a-zA-Z0-9_-]+)\s*:\s*var\([^,]+,\s*([^)]+)\)/g;
@@ -176,9 +274,12 @@ const resolveMermaidCssVars = (svg: string, theme: ResolvedTheme): string => {
       const val = m[2]?.trim();
       if (
         name !== undefined &&
+        fallbacks[name] === undefined &&
         val !== undefined &&
         !val.includes("var(") &&
-        !val.includes("color(from")
+        !val.includes("color(from") &&
+        !val.includes("hsl(from") &&
+        !val.includes("rgb(from")
       ) {
         fallbacks[name] = val;
       }
@@ -186,13 +287,16 @@ const resolveMermaidCssVars = (svg: string, theme: ResolvedTheme): string => {
   }
 
   let resolved = svg;
-  for (let pass = 0; pass < 2; pass += 1) {
-    resolved = resolved.replace(/var\((--_[a-zA-Z0-9_-]+)(?:,\s*([^)]+))?\)/g, (_m, name: string, inlineFb?: string) => {
-      const mapped = fallbacks[name];
-      if (mapped !== undefined) return mapped;
-      if (inlineFb !== undefined && !inlineFb.includes("var(")) return inlineFb.trim();
-      return t.ink;
-    });
+  for (let pass = 0; pass < 3; pass += 1) {
+    resolved = resolved.replace(
+      /var\((--_[a-zA-Z0-9_-]+)(?:,\s*([^)]+))?\)/g,
+      (_m, name: string, inlineFb?: string) => {
+        const mapped = fallbacks[name];
+        if (mapped !== undefined) return mapped;
+        if (inlineFb !== undefined && !inlineFb.includes("var(")) return inlineFb.trim();
+        return t.muted;
+      },
+    );
   }
   return resolved;
 };
@@ -216,8 +320,6 @@ const wrapMermaidFallbackSvg = (
   width: number,
   height: number,
 ): string => {
-  const paddedW = width + 32;
-  const paddedH = height + 32;
   const withVars = resolveMermaidCssVars(rawSvg, theme);
   const withDims = withVars.replace(
     /<svg\b([^>]*)>/i,
@@ -226,12 +328,36 @@ const wrapMermaidFallbackSvg = (
       if (!/\bxmlns=/.test(updated)) {
         updated += ' xmlns="http://www.w3.org/2000/svg"';
       }
-      if (/\bviewBox="[^"]*"/i.test(updated)) {
+
+      // Preserve Mermaid's original minX/minY (e.g. negative origins in gitGraph) and pad all 4 sides by 16px
+      let minX = 0;
+      let minY = 0;
+      let vbW = width;
+      let vbH = height;
+      const vbMatch = /\bviewBox="([^"]*)"/i.exec(updated);
+      if (vbMatch !== null && vbMatch[1] !== undefined) {
+        const parts = vbMatch[1].trim().split(/[\s,]+/).map(Number);
+        if (parts.length === 4 && parts.every((n) => Number.isFinite(n))) {
+          minX = parts[0]!;
+          minY = parts[1]!;
+          vbW = Math.max(1, Math.ceil(parts[2]!));
+          vbH = Math.max(1, Math.ceil(parts[3]!));
+        }
+      }
+      const padX = minX - 16;
+      const padY = minY - 16;
+      const paddedW = vbW + 32;
+      const paddedH = vbH + 32;
+
+      if (vbMatch !== null) {
         updated = updated.replace(
           /\bviewBox="([^"]*)"/i,
-          `viewBox="-16 -16 ${paddedW} ${paddedH}"`,
+          `viewBox="${padX} ${padY} ${paddedW} ${paddedH}"`,
         );
+      } else {
+        updated += ` viewBox="${padX} ${padY} ${paddedW} ${paddedH}"`;
       }
+
       if (/\bwidth="[^"]*"/i.test(updated)) {
         updated = updated.replace(/\bwidth="[^"]*"/i, `width="${paddedW}"`);
       } else {
@@ -242,7 +368,7 @@ const wrapMermaidFallbackSvg = (
       } else {
         updated += ` height="${paddedH}"`;
       }
-      return `<svg${updated}><rect class="arc-fallback-bg" x="-16" y="-16" width="${paddedW}" height="${paddedH}" fill="${theme.tokens.paper}"/>`;
+      return `<svg${updated}><rect class="arc-fallback-bg" x="${padX}" y="${padY}" width="${paddedW}" height="${paddedH}" fill="${theme.tokens.paper}"/>`;
     },
   );
   return withDims;

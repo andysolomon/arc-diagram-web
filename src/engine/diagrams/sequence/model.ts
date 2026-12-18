@@ -24,9 +24,18 @@ export const SequenceActorSchema = Schema.Struct({
 });
 export type SequenceActor = typeof SequenceActorSchema.Type;
 
+export const SequenceBoxBoundsSchema = Schema.Struct({
+  x: Schema.optional(Schema.Number),
+  y: Schema.optional(Schema.Number),
+  width: Schema.optional(Schema.Number),
+  height: Schema.optional(Schema.Number),
+});
+export type SequenceBoxBounds = typeof SequenceBoxBoundsSchema.Type;
+
 export const SequenceBoxSchema = Schema.Struct({
   label: Schema.String,
   participants: Schema.Array(Schema.String),
+  bounds: Schema.optional(SequenceBoxBoundsSchema),
 });
 export type SequenceBox = typeof SequenceBoxSchema.Type;
 

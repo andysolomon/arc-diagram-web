@@ -20,7 +20,9 @@ export type CanvasSelection =
   | { readonly _tag: "None" }
   | { readonly _tag: "Actor"; readonly actorId: string }
   | { readonly _tag: "Message"; readonly messageIndex: number }
-  | { readonly _tag: "Note"; readonly noteIndex: number };
+  | { readonly _tag: "Note"; readonly noteIndex: number }
+  | { readonly _tag: "Box"; readonly boxIndex: number }
+  | { readonly _tag: "Fragment"; readonly fragmentIndex: number };
 
 export interface ArrowDraftState {
   readonly fromActorId: string;
@@ -28,10 +30,55 @@ export interface ArrowDraftState {
   readonly y: number;
 }
 
+export type BoxResizeHandle = "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w";
+
+export type ActiveCanvasDrag =
+  | { readonly _tag: "None" }
+  | {
+      readonly _tag: "Endpoint";
+      readonly messageIndex: number;
+      readonly end: "from" | "to";
+      readonly svgX: number;
+      readonly svgY: number;
+      readonly snapActorId: string | undefined;
+    }
+  | {
+      readonly _tag: "Actor";
+      readonly actorId: string;
+      readonly svgX: number;
+      readonly targetIndex: number;
+    }
+  | {
+      readonly _tag: "Message";
+      readonly messageIndex: number;
+      readonly svgY: number;
+      readonly targetMessageIndex: number;
+    }
+  | {
+      readonly _tag: "Note";
+      readonly noteIndex: number;
+      readonly svgX: number;
+      readonly svgY: number;
+      readonly targetActorId: string;
+      readonly afterMessageIndex: number;
+      readonly guideY: number;
+    }
+  | {
+      readonly _tag: "BoxResize";
+      readonly boxIndex: number;
+      readonly handle: BoxResizeHandle;
+      readonly x: number;
+      readonly y: number;
+      readonly width: number;
+      readonly height: number;
+    };
+
 export interface SequenceCanvasCallbacks<Msg> {
   readonly onSelectActor: (actorId: string) => Msg;
   readonly onSelectMessage: (messageIndex: number) => Msg;
   readonly onSelectNote: (noteIndex: number) => Msg;
+  readonly onSelectBox: (boxIndex: number) => Msg;
+  readonly onSelectFragment: (fragmentIndex: number) => Msg;
   readonly onClearSelection: () => Msg;
   readonly onArrowClickActor: (actorId: string, y: number) => Msg;
   readonly onHoverActor: (actorId: string | undefined) => Msg;
@@ -163,56 +210,76 @@ const renderMarkers = <Msg>(h: Html.H<Msg>, theme: ResolvedTheme) => {
 const renderFragmentFrame = <Msg>(
   h: Html.H<Msg>,
   frag: PositionedFragment,
+  fragmentIndex: number,
   theme: ResolvedTheme,
+  selected: boolean,
+  cb: SequenceCanvasCallbacks<Msg>,
 ) => {
   const t = theme.tokens;
-  const border = rgba(t.inkRgb, 0.22);
-  const bg = rgba(t.inkRgb, 0.04);
+  const border = selected ? t.link : rgba(t.inkRgb, 0.22);
+  const bg = selected ? rgba(t.accentRgb, 0.06) : rgba(t.inkRgb, 0.04);
 
-  return h.g.attr("data-fragment", frag.operator).children(
-    h.rect.attrs({
-      x: String(frag.x),
-      y: String(frag.y),
-      width: String(frag.width),
-      height: String(frag.height),
-      rx: "4",
-      fill: bg,
-      stroke: border,
-      "stroke-width": "0.9",
-    }),
-    h.rect.attrs({
-      x: String(frag.x),
-      y: String(frag.y),
-      width: String(frag.tabWidth),
-      height: "18",
-      rx: "2",
-      fill: t.paper,
-      stroke: border,
-      "stroke-width": "0.9",
-    }),
-    h.svgText
-      .attrs({
-        x: String(frag.x + 8),
-        y: String(frag.y + 12),
-        fill: t.muted,
-        "font-family": theme.fonts.mono,
-        "font-size": "8.5",
-        "font-weight": "600",
-        "letter-spacing": "0.08em",
-      })
-      .children(frag.operatorLabel),
-    ...frag.dividers.map((div) =>
-      h.line.attrs({
-        x1: String(frag.x + 1),
-        y1: String(div.y),
-        x2: String(frag.x + frag.width - 1),
-        y2: String(div.y),
-        stroke: rgba(t.inkRgb, 0.2),
-        "stroke-width": "0.9",
-        "stroke-dasharray": "4 4",
+  return h.g
+    .class("ia-fragment", selected && "is-selected")
+    .attr("data-fragment", frag.operator)
+    .attr("data-fragment-index", String(fragmentIndex))
+    .on("click", () => cb.onSelectFragment(fragmentIndex))
+    .children(
+      selected
+        ? h.rect.attrs({
+            x: String(frag.x - 4),
+            y: String(frag.y - 4),
+            width: String(frag.width + 8),
+            height: String(frag.height + 8),
+            rx: "7",
+            fill: "none",
+            stroke: t.link,
+            "stroke-width": "1.5",
+          })
+        : undefined,
+      h.rect.attrs({
+        x: String(frag.x),
+        y: String(frag.y),
+        width: String(frag.width),
+        height: String(frag.height),
+        rx: "4",
+        fill: bg,
+        stroke: border,
+        "stroke-width": selected ? "1.4" : "0.9",
       }),
-    ),
-  );
+      h.rect.attrs({
+        x: String(frag.x),
+        y: String(frag.y),
+        width: String(frag.tabWidth),
+        height: "18",
+        rx: "2",
+        fill: t.paper,
+        stroke: border,
+        "stroke-width": selected ? "1.3" : "0.9",
+      }),
+      h.svgText
+        .attrs({
+          x: String(frag.x + 8),
+          y: String(frag.y + 12),
+          fill: selected ? t.link : t.muted,
+          "font-family": theme.fonts.mono,
+          "font-size": "8.5",
+          "font-weight": "600",
+          "letter-spacing": "0.08em",
+        })
+        .children(frag.operatorLabel),
+      ...frag.dividers.map((div) =>
+        h.line.attrs({
+          x1: String(frag.x + 1),
+          y1: String(div.y),
+          x2: String(frag.x + frag.width - 1),
+          y2: String(div.y),
+          stroke: rgba(t.inkRgb, 0.2),
+          "stroke-width": "0.9",
+          "stroke-dasharray": "4 4",
+        }),
+      ),
+    );
 };
 
 const renderFragmentGuards = <Msg>(
@@ -222,7 +289,7 @@ const renderFragmentGuards = <Msg>(
   fragMask: string,
 ) => {
   const t = theme.tokens;
-  return h.g.children(
+  return h.g.attr("pointer-events", "none").children(
     frag.firstGuardText.length > 0
       ? h.g.children(
           h.rect.attrs({
@@ -291,7 +358,7 @@ const renderInteractiveActor = <Msg>(
 
   const handleClick = () => {
     if (tool === "arrow") return cb.onArrowClickActor(pa.actor.id, layout.lifelineTopY + 52);
-    if (tool === "note") return cb.onPlaceNoteOnActor(pa.actor.id);
+    if (tool === "note") return undefined;
     if (tool === "actor") return cb.onPlaceActor();
     if (tool === "fragment") return cb.onPlaceFragment();
     return cb.onSelectActor(pa.actor.id);
@@ -351,6 +418,7 @@ const renderInteractiveActor = <Msg>(
       // Actor header card (exact curated arc-diagram geometry: top-left hairline tag)
       h.g
         .class("ia-actor-card")
+        .attr("data-drag-actor", pa.actor.id)
         .on("click", handleClick)
         .on("pointerenter", () => cb.onHoverActor(pa.actor.id))
         .on("pointerleave", () => cb.onHoverActor(undefined))
@@ -496,6 +564,7 @@ const renderInteractiveMessage = <Msg>(
   return h.g
     .class("ia-message", selected && "is-selected")
     .attr("data-message-index", String(msg.index))
+    .attr("data-drag-message", selected ? String(msg.index) : undefined)
     .on("click", () => cb.onSelectMessage(msg.index))
     .children(
       selected
@@ -579,25 +648,53 @@ const renderInteractiveMessage = <Msg>(
         })
         .children(msg.displayText),
 
-      selected && !msg.isSelf
-        ? h.circle.attrs({
-            cx: String(msg.x1),
-            cy: String(msg.y),
-            r: "4.5",
-            fill: t.paper,
-            stroke: t.link,
-            "stroke-width": "2",
-          })
+      selected
+        ? h.g
+            .class("ia-handle")
+            .attrs({
+              "data-drag-handle": "from",
+              "data-message-index": String(msg.index),
+            })
+            .children(
+              h.circle.attrs({
+                cx: String(msg.x1),
+                cy: String(msg.y),
+                r: "14",
+                fill: "transparent",
+              }),
+              h.circle.class("ia-handle-dot").attrs({
+                cx: String(msg.x1),
+                cy: String(msg.y),
+                r: "5.5",
+                fill: t.paper,
+                stroke: t.link,
+                "stroke-width": "2.2",
+              }),
+            )
         : undefined,
-      selected && !msg.isSelf
-        ? h.circle.attrs({
-            cx: String(msg.x2),
-            cy: String(msg.y),
-            r: "4.5",
-            fill: t.paper,
-            stroke: t.link,
-            "stroke-width": "2",
-          })
+      selected
+        ? h.g
+            .class("ia-handle")
+            .attrs({
+              "data-drag-handle": "to",
+              "data-message-index": String(msg.index),
+            })
+            .children(
+              h.circle.attrs({
+                cx: String(msg.x2),
+                cy: String(msg.isSelf ? msg.y + msg.selfLoopHeight : msg.y),
+                r: "14",
+                fill: "transparent",
+              }),
+              h.circle.class("ia-handle-dot").attrs({
+                cx: String(msg.x2),
+                cy: String(msg.isSelf ? msg.y + msg.selfLoopHeight : msg.y),
+                r: "5.5",
+                fill: t.paper,
+                stroke: t.link,
+                "stroke-width": "2.2",
+              }),
+            )
         : undefined,
     );
 };
@@ -614,6 +711,7 @@ const renderInteractiveNote = <Msg>(
   return h.g
     .class("ia-note", selected && "is-selected")
     .attr("data-note-index", String(noteIndex))
+    .attr("data-drag-note", String(noteIndex))
     .on("click", () => cb.onSelectNote(noteIndex))
     .children(
       selected
@@ -831,6 +929,7 @@ export const renderInteractiveSequenceCanvas = <Msg>(
     readonly selection: CanvasSelection;
     readonly arrowDraft: ArrowDraftState | undefined;
     readonly hoveredActorId: string | undefined;
+    readonly activeDrag: ActiveCanvasDrag;
   },
   cb: SequenceCanvasCallbacks<Msg>,
 ) => {
@@ -843,7 +942,9 @@ export const renderInteractiveSequenceCanvas = <Msg>(
   const snapTargetId =
     options.arrowDraft !== undefined
       ? (options.hoveredActorId ?? options.arrowDraft.toActorId)
-      : undefined;
+      : options.activeDrag._tag === "Endpoint"
+        ? options.activeDrag.snapActorId
+        : undefined;
   const toActor =
     snapTargetId !== undefined ? layout.actors.find((a) => a.actor.id === snapTargetId) : undefined;
 
@@ -889,34 +990,62 @@ export const renderInteractiveSequenceCanvas = <Msg>(
           })
         : undefined,
 
-      // Boxes (clean solid hairline container matching curated arc-diagram style)
-      ...layout.boxes.map((box) =>
-        h.g.children(
-          h.rect.attrs({
-            x: String(box.x),
-            y: String(box.y),
-            width: String(box.width),
-            height: String(box.height),
-            rx: "8",
-            fill: rgba(t.inkRgb, 0.03),
-            stroke: rgba(t.inkRgb, 0.16),
-            "stroke-width": "0.9",
-          }),
-          h.svgText
-            .attrs({
-              x: String(box.x + 12),
-              y: String(box.y + 18),
-              fill: t.soft,
-              "font-family": theme.fonts.mono,
-              "font-size": "9",
-              "letter-spacing": "0.1em",
-            })
-            .children(box.label.toUpperCase()),
-        ),
-      ),
+      // Boxes (selectable & directly editable container matching curated arc-diagram style)
+      ...layout.boxes.map((box, boxIndex) => {
+        const isSelected =
+          options.selection._tag === "Box" && options.selection.boxIndex === boxIndex;
+        return h.g
+          .class("ia-box", isSelected && "is-selected")
+          .attr("data-box-index", String(boxIndex))
+          .on("click", () => cb.onSelectBox(boxIndex))
+          .children(
+            isSelected
+              ? h.rect.attrs({
+                  x: String(box.x - 4),
+                  y: String(box.y - 4),
+                  width: String(box.width + 8),
+                  height: String(box.height + 8),
+                  rx: "11",
+                  fill: "none",
+                  stroke: t.link,
+                  "stroke-width": "1.6",
+                })
+              : undefined,
+            h.rect.attrs({
+              x: String(box.x),
+              y: String(box.y),
+              width: String(box.width),
+              height: String(box.height),
+              rx: "8",
+              fill: isSelected ? rgba(t.accentRgb, 0.05) : rgba(t.inkRgb, 0.03),
+              stroke: isSelected ? t.link : rgba(t.inkRgb, 0.16),
+              "stroke-width": isSelected ? "1.4" : "0.9",
+            }),
+            h.svgText
+              .attrs({
+                x: String(box.x + 12),
+                y: String(box.y + 18),
+                fill: isSelected ? t.link : t.soft,
+                "font-family": theme.fonts.mono,
+                "font-size": "9",
+                "font-weight": isSelected ? "700" : "500",
+                "letter-spacing": "0.1em",
+              })
+              .children(box.label.toUpperCase()),
+          );
+      }),
 
       // Fragment frames behind lifelines/activations
-      ...layout.fragments.map((frag) => renderFragmentFrame(h, frag, theme)),
+      ...layout.fragments.map((frag, i) =>
+        renderFragmentFrame(
+          h,
+          frag,
+          i,
+          theme,
+          options.selection._tag === "Fragment" && options.selection.fragmentIndex === i,
+          cb,
+        ),
+      ),
 
       // Interactive Actors + Lifelines
       ...layout.actors.map((pa) =>
@@ -927,7 +1056,8 @@ export const renderInteractiveSequenceCanvas = <Msg>(
           theme,
           options.selection._tag === "Actor" && options.selection.actorId === pa.actor.id,
           options.arrowDraft?.fromActorId === pa.actor.id,
-          options.arrowDraft !== undefined && snapTargetId === pa.actor.id,
+          (options.arrowDraft !== undefined || options.activeDrag._tag === "Endpoint") &&
+            snapTargetId === pa.actor.id,
           options.tool,
           cb,
         ),
@@ -1000,6 +1130,315 @@ export const renderInteractiveSequenceCanvas = <Msg>(
               renderLegendSwatch(h, item, layout.legend!.rowY, theme),
             ),
           )
+        : undefined,
+
+      // Selected Box resize handles (tldraw-style 4 corners + 4 edges rendered on top for effortless mouse & touch grab)
+      options.selection._tag === "Box"
+        ? (() => {
+            const boxIndex = options.selection.boxIndex;
+            const rawBox = layout.boxes[boxIndex];
+            if (rawBox === undefined) return undefined;
+            const activeResize =
+              options.activeDrag._tag === "BoxResize" && options.activeDrag.boxIndex === boxIndex
+                ? options.activeDrag
+                : undefined;
+            const bx = activeResize !== undefined ? activeResize.x : rawBox.x;
+            const by = activeResize !== undefined ? activeResize.y : rawBox.y;
+            const bw = activeResize !== undefined ? activeResize.width : rawBox.width;
+            const bh = activeResize !== undefined ? activeResize.height : rawBox.height;
+            const cx = bx + bw / 2;
+            const cy = by + bh / 2;
+
+            const cornerHandle = (dir: "nw" | "ne" | "se" | "sw", hx: number, hy: number) =>
+              h.g
+                .class(`ia-resize-handle ia-resize-${dir}`)
+                .attr("data-resize-box", String(boxIndex))
+                .attr("data-resize-handle", dir)
+                .children(
+                  h.circle.attrs({
+                    cx: String(hx),
+                    cy: String(hy),
+                    r: "14",
+                    fill: "transparent",
+                  }),
+                  h.rect.class("ia-resize-shape").attrs({
+                    x: String(hx - 4.5),
+                    y: String(hy - 4.5),
+                    width: "9",
+                    height: "9",
+                    rx: "2",
+                    fill: t.paper,
+                    stroke: activeResize?.handle === dir ? t.accent : t.link,
+                    "stroke-width": "1.8",
+                  }),
+                );
+
+            const edgeHandle = (dir: "n" | "s" | "e" | "w", hx: number, hy: number) => {
+              const horiz = dir === "n" || dir === "s";
+              const w = horiz ? 20 : 6;
+              const ht = horiz ? 6 : 20;
+              return h.g
+                .class(`ia-resize-handle ia-resize-${dir}`)
+                .attr("data-resize-box", String(boxIndex))
+                .attr("data-resize-handle", dir)
+                .children(
+                  h.rect.attrs({
+                    x: String(hx - (horiz ? 18 : 12)),
+                    y: String(hy - (horiz ? 12 : 18)),
+                    width: String(horiz ? 36 : 24),
+                    height: String(horiz ? 24 : 36),
+                    fill: "transparent",
+                  }),
+                  h.rect.class("ia-resize-shape").attrs({
+                    x: String(hx - w / 2),
+                    y: String(hy - ht / 2),
+                    width: String(w),
+                    height: String(ht),
+                    rx: "3",
+                    fill: t.paper,
+                    stroke: activeResize?.handle === dir ? t.accent : t.link,
+                    "stroke-width": "1.7",
+                  }),
+                );
+            };
+
+            return h.g.attr("data-box-resize-overlay", String(boxIndex)).children(
+              // Live dashed preview outline & size badge while actively resizing
+              activeResize !== undefined
+                ? h.g.attr("pointer-events", "none").children(
+                    h.rect.attrs({
+                      x: String(bx),
+                      y: String(by),
+                      width: String(bw),
+                      height: String(bh),
+                      rx: "8",
+                      fill: rgba(t.accentRgb, 0.07),
+                      stroke: t.accent,
+                      "stroke-width": "1.8",
+                      "stroke-dasharray": "6 4",
+                    }),
+                    h.rect.attrs({
+                      x: String(cx - 42),
+                      y: String(by + bh + 6),
+                      width: "84",
+                      height: "20",
+                      rx: "5",
+                      fill: t.paper,
+                      stroke: t.accent,
+                      "stroke-width": "1.1",
+                    }),
+                    h.svgText
+                      .attrs({
+                        x: String(cx),
+                        y: String(by + bh + 19),
+                        "text-anchor": "middle",
+                        fill: t.accent,
+                        "font-family": theme.fonts.mono,
+                        "font-size": "9.5",
+                        "font-weight": "700",
+                      })
+                      .children(`${Math.round(bw)} × ${Math.round(bh)}`),
+                  )
+                : undefined,
+              edgeHandle("n", cx, by),
+              edgeHandle("s", cx, by + bh),
+              edgeHandle("w", bx, cy),
+              edgeHandle("e", bx + bw, cy),
+              cornerHandle("nw", bx, by),
+              cornerHandle("ne", bx + bw, by),
+              cornerHandle("sw", bx, by + bh),
+              cornerHandle("se", bx + bw, by + bh),
+            );
+          })()
+        : undefined,
+
+      // Live rubber-band preview when dragging a selected message endpoint handle (tldraw style)
+      options.activeDrag._tag === "Endpoint"
+        ? (() => {
+            const drag = options.activeDrag;
+            const msg = layout.messages.find((m) => m.index === drag.messageIndex);
+            if (msg === undefined) return undefined;
+            const fixedActorId = drag.end === "from" ? msg.toId : msg.fromId;
+            const fixedActor = layout.actors.find((a) => a.actor.id === fixedActorId);
+            if (fixedActor === undefined) return undefined;
+            const snapped =
+              drag.snapActorId !== undefined
+                ? layout.actors.find((a) => a.actor.id === drag.snapActorId)
+                : undefined;
+            const targetX = snapped !== undefined ? snapped.cx : drag.svgX;
+            const y = msg.y;
+            const isSelf = snapped !== undefined && snapped.actor.id === fixedActor.actor.id;
+            const x1 = drag.end === "from" ? targetX : fixedActor.cx;
+            const x2 = drag.end === "to" ? targetX : fixedActor.cx;
+            const badgeText =
+              snapped !== undefined
+                ? drag.end === "from"
+                  ? `${snapped.actor.id} -> ${fixedActor.actor.id}`
+                  : `${fixedActor.actor.id} -> ${snapped.actor.id}`
+                : "Drop on actor";
+            return h.g.attr("pointer-events", "none").children(
+              isSelf
+                ? h.path.attrs({
+                    d: `M ${fixedActor.cx} ${y} H ${fixedActor.cx + 48} V ${y + 28} H ${fixedActor.cx}`,
+                    fill: "none",
+                    stroke: t.accent,
+                    "stroke-width": "2.2",
+                    "stroke-dasharray": "6 4",
+                    "marker-end": "url(#ia-arrow-focal)",
+                  })
+                : h.line.attrs({
+                    x1: String(x1),
+                    y1: String(y),
+                    x2: String(x2),
+                    y2: String(y),
+                    stroke: t.accent,
+                    "stroke-width": "2.2",
+                    "stroke-dasharray": "6 4",
+                    "marker-end": "url(#ia-arrow-focal)",
+                  }),
+              h.circle.attrs({
+                cx: String(targetX),
+                cy: String(isSelf ? y + 28 : y),
+                r: "6.5",
+                fill: t.accent,
+                stroke: t.paper,
+                "stroke-width": "2",
+              }),
+              h.svgText
+                .attrs({
+                  x: String(isSelf ? fixedActor.cx + 56 : (x1 + x2) / 2),
+                  y: String(y - 12),
+                  "text-anchor": isSelf ? "start" : "middle",
+                  fill: t.accent,
+                  "font-family": theme.fonts.mono,
+                  "font-size": "10",
+                  "font-weight": "700",
+                })
+                .children(badgeText),
+            );
+          })()
+        : undefined,
+
+      // Live column insertion indicator when dragging an actor horizontally
+      options.activeDrag._tag === "Actor"
+        ? (() => {
+            const drag = options.activeDrag;
+            const targetActor = layout.actors[drag.targetIndex];
+            const draggedActor = layout.actors.find((a) => a.actor.id === drag.actorId);
+            if (targetActor === undefined || draggedActor === undefined) return undefined;
+            const guideX =
+              drag.targetIndex > layout.actors.findIndex((a) => a.actor.id === drag.actorId)
+                ? targetActor.x + targetActor.width + 8
+                : targetActor.x - 8;
+            return h.g.attr("pointer-events", "none").children(
+              h.line.attrs({
+                x1: String(guideX),
+                y1: String(layout.topY - 8),
+                x2: String(guideX),
+                y2: String(layout.lifelineBottomY),
+                stroke: t.accent,
+                "stroke-width": "2.5",
+                "stroke-dasharray": "6 4",
+              }),
+              h.rect.attrs({
+                x: String(drag.svgX - draggedActor.width / 2),
+                y: String(draggedActor.y),
+                width: String(draggedActor.width),
+                height: String(draggedActor.height),
+                rx: "6",
+                fill: t.accentTint,
+                stroke: t.accent,
+                "stroke-width": "1.6",
+                "fill-opacity": "0.85",
+              }),
+              h.svgText
+                .attrs({
+                  x: String(drag.svgX),
+                  y: String(draggedActor.y + 34),
+                  "text-anchor": "middle",
+                  fill: t.ink,
+                  "font-family": theme.fonts.sans,
+                  "font-size": "12",
+                  "font-weight": "600",
+                })
+                .children(draggedActor.actor.label),
+            );
+          })()
+        : undefined,
+
+      // Live horizontal drop guide when dragging a message vertically
+      options.activeDrag._tag === "Message"
+        ? (() => {
+            const drag = options.activeDrag;
+            const targetMsg = layout.messages.find((m) => m.index === drag.targetMessageIndex);
+            if (targetMsg === undefined) return undefined;
+            const guideY = targetMsg.y;
+            return h.g.attr("pointer-events", "none").children(
+              h.line.attrs({
+                x1: "40",
+                y1: String(guideY),
+                x2: String(layout.width - 40),
+                y2: String(guideY),
+                stroke: t.accent,
+                "stroke-width": "2",
+                "stroke-dasharray": "6 4",
+              }),
+              h.circle.attrs({
+                cx: "40",
+                cy: String(guideY),
+                r: "4.5",
+                fill: t.accent,
+              }),
+              h.circle.attrs({
+                cx: String(layout.width - 40),
+                cy: String(guideY),
+                r: "4.5",
+                fill: t.accent,
+              }),
+            );
+          })()
+        : undefined,
+
+      // Live horizontal + lifeline drop guide when dragging a Note anywhere on the canvas
+      options.activeDrag._tag === "Note"
+        ? (() => {
+            const drag = options.activeDrag;
+            const actor = layout.actors.find((a) => a.actor.id === drag.targetActorId);
+            const x = actor !== undefined ? actor.cx : drag.svgX;
+            const y = drag.guideY;
+            return h.g.attr("pointer-events", "none").children(
+              h.line.attrs({
+                x1: "40",
+                y1: String(y),
+                x2: String(layout.width - 40),
+                y2: String(y),
+                stroke: t.accent,
+                "stroke-width": "1.6",
+                "stroke-dasharray": "5 4",
+              }),
+              h.rect.attrs({
+                x: String(x - 68),
+                y: String(y - 16),
+                width: "136",
+                height: "32",
+                rx: "5",
+                fill: t.accentTint,
+                stroke: t.accent,
+                "stroke-width": "1.6",
+              }),
+              h.svgText
+                .attrs({
+                  x: String(x),
+                  y: String(y + 4),
+                  "text-anchor": "middle",
+                  fill: t.ink,
+                  "font-family": theme.fonts.mono,
+                  "font-size": "9.5",
+                  "font-weight": "600",
+                })
+                .children(`Note over ${drag.targetActorId}`),
+            );
+          })()
         : undefined,
 
       // Live ghost arrow preview when connecting two actors in Arrow tool

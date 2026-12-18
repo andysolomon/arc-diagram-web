@@ -235,10 +235,23 @@ export const normalizeSequenceModel = (
       };
     });
 
-    const boxes: Array<SequenceBox> = (raw.boxes ?? []).map((b) => ({
-      label: (b.label ?? "").trim(),
-      participants: [...(b.participants ?? [])],
-    }));
+    const boxes: Array<SequenceBox> = (raw.boxes ?? []).map((b, idx) => {
+      const override = annotations.boxes[idx];
+      const bounds =
+        override !== undefined
+          ? {
+              ...(override.x !== undefined ? { x: override.x } : {}),
+              ...(override.y !== undefined ? { y: override.y } : {}),
+              ...(override.width !== undefined ? { width: override.width } : {}),
+              ...(override.height !== undefined ? { height: override.height } : {}),
+            }
+          : undefined;
+      return {
+        label: (b.label ?? "").trim(),
+        participants: [...(b.participants ?? [])],
+        ...(bounds !== undefined ? { bounds } : {}),
+      };
+    });
 
     let autonumberEnabled = false;
     let messageCounter = 0;

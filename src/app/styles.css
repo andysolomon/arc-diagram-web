@@ -89,14 +89,54 @@ body,
 .ia-actor-card,
 .ia-lifeline-hit,
 .ia-message,
-.ia-note {
+.ia-note,
+.ia-box,
+.ia-fragment {
   cursor: pointer;
+}
+
+.ia-handle {
+  cursor: grab;
+}
+
+.ia-handle:active {
+  cursor: grabbing;
+}
+
+.ia-handle:hover .ia-handle-dot {
+  stroke-width: 3;
+}
+
+.ia-resize-nw,
+.ia-resize-se {
+  cursor: nwse-resize;
+}
+
+.ia-resize-ne,
+.ia-resize-sw {
+  cursor: nesw-resize;
+}
+
+.ia-resize-n,
+.ia-resize-s {
+  cursor: ns-resize;
+}
+
+.ia-resize-e,
+.ia-resize-w {
+  cursor: ew-resize;
+}
+
+.ia-resize-handle:hover .ia-resize-shape {
+  stroke-width: 2.6;
 }
 
 .ia-svg.tool-hand .ia-actor-card,
 .ia-svg.tool-hand .ia-lifeline-hit,
 .ia-svg.tool-hand .ia-message,
-.ia-svg.tool-hand .ia-note {
+.ia-svg.tool-hand .ia-note,
+.ia-svg.tool-hand .ia-box,
+.ia-svg.tool-hand .ia-fragment {
   cursor: grab;
 }
 

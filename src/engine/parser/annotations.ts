@@ -8,6 +8,14 @@ export interface ActorAnnotation {
   readonly sublabel?: string | undefined;
 }
 
+export interface BoxBoundsOverride {
+  readonly index: number;
+  readonly x?: number | undefined;
+  readonly y?: number | undefined;
+  readonly width?: number | undefined;
+  readonly height?: number | undefined;
+}
+
 export interface ArcAnnotations {
   readonly title?: string | undefined;
   readonly eyebrow?: string | undefined;
@@ -16,6 +24,7 @@ export interface ArcAnnotations {
   readonly dots?: boolean | undefined;
   readonly legend?: boolean | undefined;
   readonly actors: Readonly<Record<string, ActorAnnotation>>;
+  readonly boxes: Readonly<Record<number, BoxBoundsOverride>>;
   readonly focalMessages: ReadonlySet<number>;
   readonly linkMessages: ReadonlySet<number>;
 }
@@ -74,6 +83,7 @@ export const extractArcAnnotations = (source: string): ArcAnnotations => {
   let dots: boolean | undefined;
   let legend: boolean | undefined;
   const actors: Record<string, ActorAnnotation> = {};
+  const boxes: Record<number, BoxBoundsOverride> = {};
   const focalMessages = new Set<number>();
   const linkMessages = new Set<number>();
 
@@ -147,6 +157,32 @@ export const extractArcAnnotations = (source: string): ArcAnnotations => {
         tag: kv["tag"] ?? existing?.tag,
         sublabel: kv["sub"] ?? kv["sublabel"] ?? existing?.sublabel,
       };
+      continue;
+    }
+
+    const boxMatch = /^box\s+(\d+)\s+(.+)$/i.exec(body);
+    if (boxMatch !== null) {
+      const index = Number.parseInt(boxMatch[1] ?? "", 10);
+      const rest = boxMatch[2];
+      if (!Number.isInteger(index) || index < 0 || rest === undefined) continue;
+      const kv = parseKeyValues(rest);
+      const parseNum = (raw: string | undefined): number | undefined => {
+        if (raw === undefined) return undefined;
+        const n = Number(raw);
+        return Number.isFinite(n) ? n : undefined;
+      };
+      const existing = boxes[index];
+      const x = parseNum(kv["x"]) ?? existing?.x;
+      const y = parseNum(kv["y"]) ?? existing?.y;
+      const width = parseNum(kv["w"] ?? kv["width"]) ?? existing?.width;
+      const height = parseNum(kv["h"] ?? kv["height"]) ?? existing?.height;
+      boxes[index] = {
+        index,
+        ...(x !== undefined ? { x } : {}),
+        ...(y !== undefined ? { y } : {}),
+        ...(width !== undefined ? { width } : {}),
+        ...(height !== undefined ? { height } : {}),
+      };
     }
   }
 
@@ -158,6 +194,7 @@ export const extractArcAnnotations = (source: string): ArcAnnotations => {
     dots,
     legend,
     actors,
+    boxes,
     focalMessages,
     linkMessages,
   };

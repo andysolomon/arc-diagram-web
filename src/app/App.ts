@@ -3,6 +3,7 @@ import { Command, Mount, UiSchema } from "effect/ui";
 import { Html, HtmlSubscription } from "effect/ui/html";
 import {
   addActor,
+  clearBoxBounds,
   deleteActor,
   deleteMessage,
   deleteNote,
@@ -12,17 +13,29 @@ import {
   insertFragment,
   insertMessage,
   insertNote,
+  moveActorToIndex,
+  moveMessageToIndex,
+  moveNoteHorizontal,
+  moveNoteToPosition,
+  moveNoteVertical,
   renameActor,
+  renameBox,
+  renameFragment,
   renameMessage,
   renameNote,
   reorderActor,
   reorderMessage,
+  retargetMessageEndpoint,
   reverseMessageDirection,
   SEQUENCE_ARROW_OPS,
   setActorRole,
+  setBoxBounds,
+  setFragmentOperator,
   setMessageArrow,
   toggleFocalMessage,
   toggleMessageActivation,
+  unwrapBox,
+  unwrapFragment,
   type SequenceArrowOp,
 } from "../engine/bidirectional.ts";
 import {
@@ -48,6 +61,8 @@ import { DEFAULT_EXAMPLE, DIAGRAM_EXAMPLES } from "../examples/catalog.ts";
 import {
   MountFallbackSvg,
   renderInteractiveSequenceCanvas,
+  type ActiveCanvasDrag,
+  type BoxResizeHandle,
   type CanvasSelection,
   type CanvasTool,
 } from "./canvas-view.ts";
@@ -60,26 +75,153 @@ import * as Icons from "./icons.ts";
 let latestRenderedDiagram: RenderedDiagram | undefined = undefined;
 
 /* ============================================================================
- * TLDRAW-STYLE VIEWPORT GESTURE MOUNT
+ * TLDRAW-STYLE VIEWPORT & DIRECT-DRAG GESTURE MOUNT
  * Supports:
+ * - Dragging selected arrow endpoint handles to reconnect to any actor (mouse + touch)
+ * - Dragging actor cards horizontally to reorder columns (mouse + touch)
+ * - Dragging selected messages vertically to reorder steps (mouse + touch)
  * - Two-finger touch pinch-to-zoom (focal-point locked) + simultaneous two-finger pan
  * - One-finger touch drag pan (with 6px tap threshold so taps still select elements)
  * - Trackpad two-finger scroll to pan + trackpad pinch (ctrl/meta + wheel) focal zoom
  * - Desktop mouse drag pan (Hand tool, middle button, Space+drag, or empty canvas drag)
  * ============================================================================ */
-interface ViewportDelta {
-  readonly scaleFactor: number;
-  readonly focalX: number;
-  readonly focalY: number;
-  readonly dx: number;
-  readonly dy: number;
-}
+type StageGestureEvent =
+  | {
+      readonly _tag: "Camera";
+      readonly scaleFactor: number;
+      readonly focalX: number;
+      readonly focalY: number;
+      readonly dx: number;
+      readonly dy: number;
+    }
+  | {
+      readonly _tag: "DragMove";
+      readonly kind: "endpoint";
+      readonly messageIndex: number;
+      readonly end: "from" | "to";
+      readonly svgX: number;
+      readonly svgY: number;
+    }
+  | {
+      readonly _tag: "DragMove";
+      readonly kind: "actor";
+      readonly actorId: string;
+      readonly svgX: number;
+    }
+  | {
+      readonly _tag: "DragMove";
+      readonly kind: "message";
+      readonly messageIndex: number;
+      readonly svgY: number;
+    }
+  | {
+      readonly _tag: "DragMove";
+      readonly kind: "note";
+      readonly noteIndex: number;
+      readonly svgX: number;
+      readonly svgY: number;
+    }
+  | {
+      readonly _tag: "DragMove";
+      readonly kind: "box-resize";
+      readonly boxIndex: number;
+      readonly handle: BoxResizeHandle;
+      readonly svgX: number;
+      readonly svgY: number;
+    }
+  | {
+      readonly _tag: "NotePlace";
+      readonly actorId: string | undefined;
+      readonly svgX: number;
+      readonly svgY: number;
+    }
+  | {
+      readonly _tag: "DragEnd";
+    };
+
+type DragCandidate =
+  | { readonly kind: "endpoint"; readonly messageIndex: number; readonly end: "from" | "to" }
+  | { readonly kind: "box-resize"; readonly boxIndex: number; readonly handle: BoxResizeHandle }
+  | { readonly kind: "actor"; readonly actorId: string }
+  | { readonly kind: "message"; readonly messageIndex: number }
+  | { readonly kind: "note"; readonly noteIndex: number };
+
+const VALID_RESIZE_HANDLES: ReadonlySet<string> = new Set([
+  "nw",
+  "n",
+  "ne",
+  "e",
+  "se",
+  "s",
+  "sw",
+  "w",
+]);
+
+const detectDragCandidate = (target: EventTarget | null): DragCandidate | undefined => {
+  if (!(target instanceof Element)) return undefined;
+  const resizeEl = target.closest("[data-resize-handle]");
+  if (resizeEl !== null) {
+    const handle = resizeEl.getAttribute("data-resize-handle");
+    const boxIdx = Number(resizeEl.getAttribute("data-resize-box"));
+    if (
+      handle !== null &&
+      VALID_RESIZE_HANDLES.has(handle) &&
+      Number.isInteger(boxIdx) &&
+      boxIdx >= 0
+    ) {
+      return { kind: "box-resize", boxIndex: boxIdx, handle: handle as BoxResizeHandle };
+    }
+  }
+  const handleEl = target.closest("[data-drag-handle]");
+  if (handleEl !== null) {
+    const end = handleEl.getAttribute("data-drag-handle");
+    const msgIdx = Number(handleEl.getAttribute("data-message-index"));
+    if ((end === "from" || end === "to") && Number.isInteger(msgIdx) && msgIdx > 0) {
+      return { kind: "endpoint", messageIndex: msgIdx, end };
+    }
+  }
+  const noteEl = target.closest("[data-drag-note]");
+  if (noteEl !== null) {
+    const noteIdx = Number(noteEl.getAttribute("data-drag-note"));
+    if (Number.isInteger(noteIdx) && noteIdx >= 0) {
+      return { kind: "note", noteIndex: noteIdx };
+    }
+  }
+  const actorEl = target.closest("[data-drag-actor]");
+  if (actorEl !== null) {
+    const actorId = actorEl.getAttribute("data-drag-actor");
+    if (actorId !== null && actorId.length > 0) {
+      return { kind: "actor", actorId };
+    }
+  }
+  const msgEl = target.closest("[data-drag-message]");
+  if (msgEl !== null) {
+    const msgIdx = Number(msgEl.getAttribute("data-drag-message"));
+    if (Number.isInteger(msgIdx) && msgIdx > 0) {
+      return { kind: "message", messageIndex: msgIdx };
+    }
+  }
+  return undefined;
+};
+
+const clientToSvg = (
+  stageEl: HTMLElement,
+  clientX: number,
+  clientY: number,
+): { readonly x: number; readonly y: number } | undefined => {
+  const svg = stageEl.querySelector("svg.ia-svg");
+  if (!(svg instanceof SVGSVGElement)) return undefined;
+  const ctm = svg.getScreenCTM();
+  if (ctm === null) return undefined;
+  const pt = new DOMPoint(clientX, clientY).matrixTransform(ctm.inverse());
+  return { x: pt.x, y: pt.y };
+};
 
 const isInteractiveDiagramTarget = (target: EventTarget | null): boolean => {
   if (!(target instanceof Element)) return false;
   return (
     target.closest(
-      ".ia-actor-card, .ia-lifeline-hit, .ia-message, .ia-note, .floating-pill, .popover-card, button, input, select, textarea",
+      ".ia-handle, .ia-resize-handle, .ia-actor-card, .ia-lifeline-hit, .ia-message, .ia-note, .ia-box, .ia-fragment, .floating-pill, .popover-card, button, input, select, textarea",
     ) !== null
   );
 };
@@ -95,256 +237,450 @@ const stageCenter = (el: HTMLElement): { readonly cx: number; readonly cy: numbe
 
 const CanvasViewportGestures = Mount.makeStream(
   "CanvasViewportGestures",
-  { args: { isHandTool: Schema.Boolean } },
+  {
+    args: {
+      isHandTool: Schema.Boolean,
+      isSelectTool: Schema.Boolean,
+      isNoteTool: Schema.Boolean,
+    },
+  },
   (el: HTMLElement, initialArgs, changes) =>
-    Stream.callback<ViewportDelta>((queue) =>
+    Stream.callback<StageGestureEvent>((queue) =>
       Effect.gen(function* () {
         let isHand = initialArgs.isHandTool;
+        let isSelect = initialArgs.isSelectTool;
+        let isNote = initialArgs.isNoteTool;
         let spaceDown = false;
+        let suppressNextClickUntil = 0;
 
         yield* Effect.forkScoped(
           Stream.runForEach(changes, (next) =>
             Effect.sync(() => {
               isHand = next.isHandTool;
+              isSelect = next.isSelectTool;
+              isNote = next.isNoteTool;
             }),
           ),
         );
 
         yield* Effect.acquireRelease(
           Effect.sync(() => {
-
-          // ---- Wheel: trackpad scroll = pan, ctrl/meta + wheel = focal pinch-zoom ----
-          const onWheel = (ev: WheelEvent) => {
-            ev.preventDefault();
-            const isPinch = ev.ctrlKey || ev.metaKey;
-            if (isPinch) {
-              const { cx, cy } = stageCenter(el);
-              // Clamp extreme delta spikes while keeping smooth exponential zoom
-              const clamped = Math.max(-120, Math.min(120, ev.deltaY));
-              const scaleFactor = Math.exp(-clamped * 0.01);
-              Queue.offerUnsafe(queue, {
-                scaleFactor,
-                focalX: ev.clientX - cx,
-                focalY: ev.clientY - cy,
-                dx: 0,
-                dy: 0,
-              });
-            } else {
-              Queue.offerUnsafe(queue, {
-                scaleFactor: 1,
-                focalX: 0,
-                focalY: 0,
-                dx: -ev.deltaX,
-                dy: -ev.deltaY,
-              });
-            }
-          };
-
-          // ---- Safari gesture events: prevent page-level browser zoom ----
-          const preventGesture = (ev: Event) => {
-            ev.preventDefault();
-          };
-
-          // ---- Touch: 2-finger focal pinch-zoom + pan, 1-finger drag pan ----
-          let pinchPrevDist = 0;
-          let pinchPrevMx = 0;
-          let pinchPrevMy = 0;
-          let touch1Active = false;
-          let touch1Moved = false;
-          let touch1StartX = 0;
-          let touch1StartY = 0;
-          let touch1PrevX = 0;
-          let touch1PrevY = 0;
-
-          const onTouchStart = (ev: TouchEvent) => {
-            if (ev.touches.length >= 2) {
-              ev.preventDefault();
-              touch1Active = false;
-              const t0 = ev.touches[0]!;
-              const t1 = ev.touches[1]!;
-              pinchPrevDist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
-              pinchPrevMx = (t0.clientX + t1.clientX) / 2;
-              pinchPrevMy = (t0.clientY + t1.clientY) / 2;
-            } else if (ev.touches.length === 1) {
-              const target = ev.target;
-              if (target instanceof Element && target.closest(".floating-pill, .popover-card, button, input, select")) {
-                touch1Active = false;
-                return;
-              }
-              const t0 = ev.touches[0]!;
-              touch1Active = true;
-              touch1Moved = false;
-              touch1StartX = t0.clientX;
-              touch1StartY = t0.clientY;
-              touch1PrevX = t0.clientX;
-              touch1PrevY = t0.clientY;
-            }
-          };
-
-          const onTouchMove = (ev: TouchEvent) => {
-            if (ev.touches.length >= 2) {
-              ev.preventDefault();
-              const t0 = ev.touches[0]!;
-              const t1 = ev.touches[1]!;
-              const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
-              const mx = (t0.clientX + t1.clientX) / 2;
-              const my = (t0.clientY + t1.clientY) / 2;
-              if (pinchPrevDist > 4) {
-                const { cx, cy } = stageCenter(el);
-                const scaleFactor = Math.max(0.5, Math.min(2, dist / pinchPrevDist));
+            const emitDragMove = (
+              candidate: DragCandidate,
+              clientX: number,
+              clientY: number,
+            ) => {
+              const pt = clientToSvg(el, clientX, clientY);
+              if (pt === undefined) return;
+              if (candidate.kind === "endpoint") {
                 Queue.offerUnsafe(queue, {
-                  scaleFactor,
-                  focalX: pinchPrevMx - cx,
-                  focalY: pinchPrevMy - cy,
-                  dx: mx - pinchPrevMx,
-                  dy: my - pinchPrevMy,
+                  _tag: "DragMove",
+                  kind: "endpoint",
+                  messageIndex: candidate.messageIndex,
+                  end: candidate.end,
+                  svgX: pt.x,
+                  svgY: pt.y,
+                });
+              } else if (candidate.kind === "actor") {
+                Queue.offerUnsafe(queue, {
+                  _tag: "DragMove",
+                  kind: "actor",
+                  actorId: candidate.actorId,
+                  svgX: pt.x,
+                });
+              } else if (candidate.kind === "box-resize") {
+                Queue.offerUnsafe(queue, {
+                  _tag: "DragMove",
+                  kind: "box-resize",
+                  boxIndex: candidate.boxIndex,
+                  handle: candidate.handle,
+                  svgX: pt.x,
+                  svgY: pt.y,
+                });
+              } else if (candidate.kind === "note") {
+                Queue.offerUnsafe(queue, {
+                  _tag: "DragMove",
+                  kind: "note",
+                  noteIndex: candidate.noteIndex,
+                  svgX: pt.x,
+                  svgY: pt.y,
+                });
+              } else {
+                Queue.offerUnsafe(queue, {
+                  _tag: "DragMove",
+                  kind: "message",
+                  messageIndex: candidate.messageIndex,
+                  svgY: pt.y,
                 });
               }
-              pinchPrevDist = dist;
-              pinchPrevMx = mx;
-              pinchPrevMy = my;
-              return;
-            }
+            };
 
-            if (ev.touches.length === 1 && touch1Active) {
-              const t0 = ev.touches[0]!;
-              const distFromStart = Math.hypot(t0.clientX - touch1StartX, t0.clientY - touch1StartY);
-              if (!touch1Moved && distFromStart < 6) return;
-              touch1Moved = true;
+            // ---- Wheel: trackpad scroll = pan, ctrl/meta + wheel = focal pinch-zoom ----
+            const onWheel = (ev: WheelEvent) => {
               ev.preventDefault();
-              Queue.offerUnsafe(queue, {
-                scaleFactor: 1,
-                focalX: 0,
-                focalY: 0,
-                dx: t0.clientX - touch1PrevX,
-                dy: t0.clientY - touch1PrevY,
-              });
-              touch1PrevX = t0.clientX;
-              touch1PrevY = t0.clientY;
-            }
-          };
+              const isPinch = ev.ctrlKey || ev.metaKey;
+              if (isPinch) {
+                const { cx, cy } = stageCenter(el);
+                const clamped = Math.max(-120, Math.min(120, ev.deltaY));
+                const scaleFactor = Math.exp(-clamped * 0.01);
+                Queue.offerUnsafe(queue, {
+                  _tag: "Camera",
+                  scaleFactor,
+                  focalX: ev.clientX - cx,
+                  focalY: ev.clientY - cy,
+                  dx: 0,
+                  dy: 0,
+                });
+              } else {
+                Queue.offerUnsafe(queue, {
+                  _tag: "Camera",
+                  scaleFactor: 1,
+                  focalX: 0,
+                  focalY: 0,
+                  dx: -ev.deltaX,
+                  dy: -ev.deltaY,
+                });
+              }
+            };
 
-          const onTouchEnd = (ev: TouchEvent) => {
-            if (ev.touches.length < 2) {
-              pinchPrevDist = 0;
-            }
-            if (ev.touches.length === 1) {
-              // Transition smoothly from 2-finger pinch to 1-finger without jump
-              const t0 = ev.touches[0]!;
-              touch1Active = true;
-              touch1Moved = true;
-              touch1StartX = t0.clientX;
-              touch1StartY = t0.clientY;
-              touch1PrevX = t0.clientX;
-              touch1PrevY = t0.clientY;
-            } else if (ev.touches.length === 0) {
-              touch1Active = false;
-              touch1Moved = false;
-            }
-          };
+            // ---- Safari gesture events: prevent page-level browser zoom ----
+            const preventGesture = (ev: Event) => {
+              ev.preventDefault();
+            };
 
-          // ---- Mouse / Pen drag pan (Hand tool, middle button, Space+drag, or empty canvas) ----
-          let mousePanActive = false;
-          let mousePanDragged = false;
-          let mousePrevX = 0;
-          let mousePrevY = 0;
-          let mouseStartX = 0;
-          let mouseStartY = 0;
+            // ---- Touch: 2-finger pinch/pan, direct handle/node drag, or 1-finger pan ----
+            let pinchPrevDist = 0;
+            let pinchPrevMx = 0;
+            let pinchPrevMy = 0;
+            let touch1Active = false;
+            let touch1Moved = false;
+            let touch1StartX = 0;
+            let touch1StartY = 0;
+            let touch1PrevX = 0;
+            let touch1PrevY = 0;
+            let touchDragCandidate: DragCandidate | undefined = undefined;
+            let touchDragLocked = false;
 
-          const onPointerDown = (ev: PointerEvent) => {
-            if (ev.pointerType === "touch") return;
-            const middleClick = ev.button === 1;
-            const leftClick = ev.button === 0;
-            if (!middleClick && !leftClick) return;
-            const canPan =
-              middleClick ||
-              isHand ||
-              spaceDown ||
-              (leftClick && !isInteractiveDiagramTarget(ev.target));
-            if (!canPan) return;
-            if (middleClick) ev.preventDefault();
-            mousePanActive = true;
-            mousePanDragged = false;
-            mouseStartX = ev.clientX;
-            mouseStartY = ev.clientY;
-            mousePrevX = ev.clientX;
-            mousePrevY = ev.clientY;
-            try {
-              el.setPointerCapture(ev.pointerId);
-            } catch {
-              // Ignore capture failures on synthetic events
-            }
-          };
+            const onTouchStart = (ev: TouchEvent) => {
+              if (ev.touches.length >= 2) {
+                ev.preventDefault();
+                if (touchDragLocked) {
+                  touchDragLocked = false;
+                  touchDragCandidate = undefined;
+                  Queue.offerUnsafe(queue, { _tag: "DragEnd" });
+                }
+                touch1Active = false;
+                const t0 = ev.touches[0]!;
+                const t1 = ev.touches[1]!;
+                pinchPrevDist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+                pinchPrevMx = (t0.clientX + t1.clientX) / 2;
+                pinchPrevMy = (t0.clientY + t1.clientY) / 2;
+              } else if (ev.touches.length === 1) {
+                const target = ev.target;
+                if (
+                  target instanceof Element &&
+                  target.closest(".floating-pill, .popover-card, button, input, select")
+                ) {
+                  touch1Active = false;
+                  touchDragCandidate = undefined;
+                  touchDragLocked = false;
+                  return;
+                }
+                const t0 = ev.touches[0]!;
+                touch1Active = true;
+                touch1Moved = false;
+                touch1StartX = t0.clientX;
+                touch1StartY = t0.clientY;
+                touch1PrevX = t0.clientX;
+                touch1PrevY = t0.clientY;
+                touchDragCandidate = isSelect ? detectDragCandidate(target) : undefined;
+                touchDragLocked =
+                  touchDragCandidate?.kind === "endpoint" ||
+                  touchDragCandidate?.kind === "box-resize";
+                if (touchDragLocked && touchDragCandidate !== undefined) {
+                  ev.preventDefault();
+                  emitDragMove(touchDragCandidate, t0.clientX, t0.clientY);
+                }
+              }
+            };
 
-          const onPointerMove = (ev: PointerEvent) => {
-            if (ev.pointerType === "touch" || !mousePanActive) return;
-            const dist = Math.hypot(ev.clientX - mouseStartX, ev.clientY - mouseStartY);
-            if (!mousePanDragged && dist < 4) return;
-            mousePanDragged = true;
-            Queue.offerUnsafe(queue, {
-              scaleFactor: 1,
-              focalX: 0,
-              focalY: 0,
-              dx: ev.clientX - mousePrevX,
-              dy: ev.clientY - mousePrevY,
-            });
-            mousePrevX = ev.clientX;
-            mousePrevY = ev.clientY;
-          };
+            const onTouchMove = (ev: TouchEvent) => {
+              if (ev.touches.length >= 2) {
+                ev.preventDefault();
+                const t0 = ev.touches[0]!;
+                const t1 = ev.touches[1]!;
+                const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+                const mx = (t0.clientX + t1.clientX) / 2;
+                const my = (t0.clientY + t1.clientY) / 2;
+                if (pinchPrevDist > 4) {
+                  const { cx, cy } = stageCenter(el);
+                  const scaleFactor = Math.max(0.5, Math.min(2, dist / pinchPrevDist));
+                  Queue.offerUnsafe(queue, {
+                    _tag: "Camera",
+                    scaleFactor,
+                    focalX: pinchPrevMx - cx,
+                    focalY: pinchPrevMy - cy,
+                    dx: mx - pinchPrevMx,
+                    dy: my - pinchPrevMy,
+                  });
+                }
+                pinchPrevDist = dist;
+                pinchPrevMx = mx;
+                pinchPrevMy = my;
+                return;
+              }
 
-          const onPointerUp = (ev: PointerEvent) => {
-            if (!mousePanActive) return;
-            mousePanActive = false;
-            try {
-              el.releasePointerCapture(ev.pointerId);
-            } catch {
-              // Ignore
-            }
-          };
+              if (ev.touches.length === 1 && touch1Active) {
+                const t0 = ev.touches[0]!;
+                const totalDx = t0.clientX - touch1StartX;
+                const totalDy = t0.clientY - touch1StartY;
+                const distFromStart = Math.hypot(totalDx, totalDy);
 
-          const onKeyDown = (ev: KeyboardEvent) => {
-            if (ev.code === "Space" && !(ev.target instanceof HTMLInputElement || ev.target instanceof HTMLTextAreaElement)) {
-              spaceDown = true;
-            }
-          };
-          const onKeyUp = (ev: KeyboardEvent) => {
-            if (ev.code === "Space") spaceDown = false;
-          };
+                if (touchDragLocked && touchDragCandidate !== undefined) {
+                  ev.preventDefault();
+                  emitDragMove(touchDragCandidate, t0.clientX, t0.clientY);
+                  return;
+                }
 
-          el.addEventListener("wheel", onWheel, { passive: false });
-          el.addEventListener("touchstart", onTouchStart, { passive: false });
-          el.addEventListener("touchmove", onTouchMove, { passive: false });
-          el.addEventListener("touchend", onTouchEnd, { passive: true });
-          el.addEventListener("touchcancel", onTouchEnd, { passive: true });
-          el.addEventListener("gesturestart", preventGesture, { passive: false });
-          el.addEventListener("gesturechange", preventGesture, { passive: false });
-          el.addEventListener("gestureend", preventGesture, { passive: false });
-          el.addEventListener("pointerdown", onPointerDown);
-          el.addEventListener("pointermove", onPointerMove);
-          el.addEventListener("pointerup", onPointerUp);
-          el.addEventListener("pointercancel", onPointerUp);
-          window.addEventListener("keydown", onKeyDown);
-          window.addEventListener("keyup", onKeyUp);
+                if (!touch1Moved && distFromStart < 7) return;
 
-          return () => {
-            el.removeEventListener("wheel", onWheel);
-            el.removeEventListener("touchstart", onTouchStart);
-            el.removeEventListener("touchmove", onTouchMove);
-            el.removeEventListener("touchend", onTouchEnd);
-            el.removeEventListener("touchcancel", onTouchEnd);
-            el.removeEventListener("gesturestart", preventGesture);
-            el.removeEventListener("gesturechange", preventGesture);
-            el.removeEventListener("gestureend", preventGesture);
-            el.removeEventListener("pointerdown", onPointerDown);
-            el.removeEventListener("pointermove", onPointerMove);
-            el.removeEventListener("pointerup", onPointerUp);
-            el.removeEventListener("pointercancel", onPointerUp);
-            window.removeEventListener("keydown", onKeyDown);
-            window.removeEventListener("keyup", onKeyUp);
-          };
-        }),
-        (cleanup) => Effect.sync(cleanup),
-      );
+                if (!touch1Moved && touchDragCandidate !== undefined) {
+                  const wantsActor =
+                    touchDragCandidate.kind === "actor" &&
+                    Math.abs(totalDx) > Math.abs(totalDy) * 1.1;
+                  const wantsMsg =
+                    touchDragCandidate.kind === "message" &&
+                    Math.abs(totalDy) > Math.abs(totalDx) * 1.1;
+                  const wantsNote = touchDragCandidate.kind === "note";
+                  if (wantsActor || wantsMsg || wantsNote) {
+                    touchDragLocked = true;
+                    touch1Moved = true;
+                    ev.preventDefault();
+                    emitDragMove(touchDragCandidate, t0.clientX, t0.clientY);
+                    return;
+                  }
+                  touchDragCandidate = undefined;
+                }
+
+                touch1Moved = true;
+                ev.preventDefault();
+                Queue.offerUnsafe(queue, {
+                  _tag: "Camera",
+                  scaleFactor: 1,
+                  focalX: 0,
+                  focalY: 0,
+                  dx: t0.clientX - touch1PrevX,
+                  dy: t0.clientY - touch1PrevY,
+                });
+                touch1PrevX = t0.clientX;
+                touch1PrevY = t0.clientY;
+              }
+            };
+
+            const onTouchEnd = (ev: TouchEvent) => {
+              if (touchDragLocked) {
+                touchDragLocked = false;
+                touchDragCandidate = undefined;
+                suppressNextClickUntil = performance.now() + 180;
+                Queue.offerUnsafe(queue, { _tag: "DragEnd" });
+              }
+              if (ev.touches.length < 2) {
+                pinchPrevDist = 0;
+              }
+              if (ev.touches.length === 1) {
+                const t0 = ev.touches[0]!;
+                touch1Active = true;
+                touch1Moved = true;
+                touch1StartX = t0.clientX;
+                touch1StartY = t0.clientY;
+                touch1PrevX = t0.clientX;
+                touch1PrevY = t0.clientY;
+              } else if (ev.touches.length === 0) {
+                touch1Active = false;
+                touch1Moved = false;
+                touchDragCandidate = undefined;
+              }
+            };
+
+            // ---- Mouse / Pen: direct handle/node drag OR pan ----
+            let mouseMode: "none" | "pan" | "drag-pending" | "drag-active" = "none";
+            let mouseDragCandidate: DragCandidate | undefined = undefined;
+            let mousePanDragged = false;
+            let mousePrevX = 0;
+            let mousePrevY = 0;
+            let mouseStartX = 0;
+            let mouseStartY = 0;
+
+            const onPointerDown = (ev: PointerEvent) => {
+              if (ev.pointerType === "touch") return;
+              const middleClick = ev.button === 1;
+              const leftClick = ev.button === 0;
+              if (!middleClick && !leftClick) return;
+
+              mouseStartX = ev.clientX;
+              mouseStartY = ev.clientY;
+              mousePrevX = ev.clientX;
+              mousePrevY = ev.clientY;
+              mousePanDragged = false;
+
+              if (leftClick && isSelect && !spaceDown && !isHand) {
+                const cand = detectDragCandidate(ev.target);
+                if (cand !== undefined) {
+                  mouseDragCandidate = cand;
+                  if (cand.kind === "endpoint" || cand.kind === "box-resize") {
+                    ev.preventDefault();
+                    mouseMode = "drag-active";
+                    try {
+                      el.setPointerCapture(ev.pointerId);
+                    } catch {
+                      // Ignore
+                    }
+                    emitDragMove(cand, ev.clientX, ev.clientY);
+                  } else {
+                    mouseMode = "drag-pending";
+                  }
+                  return;
+                }
+              }
+
+              const canPan =
+                middleClick ||
+                isHand ||
+                spaceDown ||
+                (leftClick && !isInteractiveDiagramTarget(ev.target));
+              if (!canPan) return;
+              if (middleClick) ev.preventDefault();
+              mouseMode = "pan";
+            };
+
+            const onPointerMove = (ev: PointerEvent) => {
+              if (ev.pointerType === "touch" || mouseMode === "none") return;
+
+              if (mouseMode === "drag-pending" && mouseDragCandidate !== undefined) {
+                const dist = Math.hypot(ev.clientX - mouseStartX, ev.clientY - mouseStartY);
+                if (dist < 6) return;
+                mouseMode = "drag-active";
+                try {
+                  el.setPointerCapture(ev.pointerId);
+                } catch {
+                  // Ignore
+                }
+                emitDragMove(mouseDragCandidate, ev.clientX, ev.clientY);
+                return;
+              }
+
+              if (mouseMode === "drag-active" && mouseDragCandidate !== undefined) {
+                emitDragMove(mouseDragCandidate, ev.clientX, ev.clientY);
+                return;
+              }
+
+              if (mouseMode === "pan") {
+                const dist = Math.hypot(ev.clientX - mouseStartX, ev.clientY - mouseStartY);
+                if (!mousePanDragged && dist < 4) return;
+                if (!mousePanDragged) {
+                  mousePanDragged = true;
+                  try {
+                    el.setPointerCapture(ev.pointerId);
+                  } catch {
+                    // Ignore
+                  }
+                }
+                Queue.offerUnsafe(queue, {
+                  _tag: "Camera",
+                  scaleFactor: 1,
+                  focalX: 0,
+                  focalY: 0,
+                  dx: ev.clientX - mousePrevX,
+                  dy: ev.clientY - mousePrevY,
+                });
+                mousePrevX = ev.clientX;
+                mousePrevY = ev.clientY;
+              }
+            };
+
+            const onPointerUp = (ev: PointerEvent) => {
+              if (mouseMode === "none") return;
+              const wasActiveDrag = mouseMode === "drag-active";
+              mouseMode = "none";
+              mouseDragCandidate = undefined;
+              try {
+                el.releasePointerCapture(ev.pointerId);
+              } catch {
+                // Ignore
+              }
+              if (wasActiveDrag) {
+                suppressNextClickUntil = performance.now() + 180;
+                Queue.offerUnsafe(queue, { _tag: "DragEnd" });
+              }
+            };
+
+            const onKeyDown = (ev: KeyboardEvent) => {
+              if (
+                ev.code === "Space" &&
+                !(ev.target instanceof HTMLInputElement || ev.target instanceof HTMLTextAreaElement)
+              ) {
+                spaceDown = true;
+              }
+            };
+            const onKeyUp = (ev: KeyboardEvent) => {
+              if (ev.code === "Space") spaceDown = false;
+            };
+
+            const onClickCapture = (ev: MouseEvent) => {
+              if (performance.now() < suppressNextClickUntil) {
+                ev.stopPropagation();
+                ev.preventDefault();
+                return;
+              }
+              const inNoteTool = isNote || el.querySelector("svg.ia-svg.tool-note") !== null;
+              if (!inNoteTool) return;
+              if (!(ev.target instanceof Element)) return;
+              if (ev.target.closest(".floating-pill, .popover-card, button, input, select")) return;
+              if (ev.target.closest("svg.ia-svg") === null) return;
+              const pt = clientToSvg(el, ev.clientX, ev.clientY);
+              if (pt === undefined) return;
+              const actorEl = ev.target.closest("[data-actor-id]");
+              const actorId = actorEl?.getAttribute("data-actor-id") ?? undefined;
+              ev.stopPropagation();
+              Queue.offerUnsafe(queue, { _tag: "NotePlace", actorId, svgX: pt.x, svgY: pt.y });
+            };
+
+            el.addEventListener("click", onClickCapture, true);
+            el.addEventListener("wheel", onWheel, { passive: false });
+            el.addEventListener("touchstart", onTouchStart, { passive: false });
+            el.addEventListener("touchmove", onTouchMove, { passive: false });
+            el.addEventListener("touchend", onTouchEnd, { passive: true });
+            el.addEventListener("touchcancel", onTouchEnd, { passive: true });
+            el.addEventListener("gesturestart", preventGesture, { passive: false });
+            el.addEventListener("gesturechange", preventGesture, { passive: false });
+            el.addEventListener("gestureend", preventGesture, { passive: false });
+            el.addEventListener("pointerdown", onPointerDown);
+            el.addEventListener("pointermove", onPointerMove);
+            el.addEventListener("pointerup", onPointerUp);
+            el.addEventListener("pointercancel", onPointerUp);
+            window.addEventListener("keydown", onKeyDown);
+            window.addEventListener("keyup", onKeyUp);
+
+            return () => {
+              el.removeEventListener("click", onClickCapture, true);
+              el.removeEventListener("wheel", onWheel);
+              el.removeEventListener("touchstart", onTouchStart);
+              el.removeEventListener("touchmove", onTouchMove);
+              el.removeEventListener("touchend", onTouchEnd);
+              el.removeEventListener("touchcancel", onTouchEnd);
+              el.removeEventListener("gesturestart", preventGesture);
+              el.removeEventListener("gesturechange", preventGesture);
+              el.removeEventListener("gestureend", preventGesture);
+              el.removeEventListener("pointerdown", onPointerDown);
+              el.removeEventListener("pointermove", onPointerMove);
+              el.removeEventListener("pointerup", onPointerUp);
+              el.removeEventListener("pointercancel", onPointerUp);
+              window.removeEventListener("keydown", onKeyDown);
+              window.removeEventListener("keyup", onKeyUp);
+            };
+          }),
+          (cleanup) => Effect.sync(cleanup),
+        );
       }),
     ),
 );
@@ -373,6 +709,50 @@ const SelectionSchema = Schema.Union([
   Schema.Struct({ _tag: Schema.Literal("Actor"), actorId: Schema.String }),
   Schema.Struct({ _tag: Schema.Literal("Message"), messageIndex: Schema.Number }),
   Schema.Struct({ _tag: Schema.Literal("Note"), noteIndex: Schema.Number }),
+  Schema.Struct({ _tag: Schema.Literal("Box"), boxIndex: Schema.Number }),
+  Schema.Struct({ _tag: Schema.Literal("Fragment"), fragmentIndex: Schema.Number }),
+]);
+
+const ActiveDragSchema = Schema.Union([
+  Schema.Struct({ _tag: Schema.Literal("None") }),
+  Schema.Struct({
+    _tag: Schema.Literal("Endpoint"),
+    messageIndex: Schema.Number,
+    end: Schema.Literals(["from", "to"]),
+    svgX: Schema.Number,
+    svgY: Schema.Number,
+    snapActorId: Schema.optional(Schema.String),
+  }),
+  Schema.Struct({
+    _tag: Schema.Literal("Actor"),
+    actorId: Schema.String,
+    svgX: Schema.Number,
+    targetIndex: Schema.Number,
+  }),
+  Schema.Struct({
+    _tag: Schema.Literal("Message"),
+    messageIndex: Schema.Number,
+    svgY: Schema.Number,
+    targetMessageIndex: Schema.Number,
+  }),
+  Schema.Struct({
+    _tag: Schema.Literal("Note"),
+    noteIndex: Schema.Number,
+    svgX: Schema.Number,
+    svgY: Schema.Number,
+    targetActorId: Schema.String,
+    afterMessageIndex: Schema.Number,
+    guideY: Schema.Number,
+  }),
+  Schema.Struct({
+    _tag: Schema.Literal("BoxResize"),
+    boxIndex: Schema.Number,
+    handle: Schema.Literals(["nw", "n", "ne", "e", "se", "s", "sw", "w"]),
+    x: Schema.Number,
+    y: Schema.Number,
+    width: Schema.Number,
+    height: Schema.Number,
+  }),
 ]);
 
 const ModelSchema = Schema.Struct({
@@ -392,6 +772,7 @@ const ModelSchema = Schema.Struct({
   tool: ToolSchema,
   arrowOp: ArrowOpSchema,
   selection: SelectionSchema,
+  activeDrag: ActiveDragSchema,
   arrowFromActorId: Schema.optional(Schema.String),
   hoveredActorId: Schema.optional(Schema.String),
   syncedLine: Schema.optional(Schema.Number),
@@ -447,19 +828,29 @@ const Message = UiSchema.TaggedEnum({
   SelectActor: { actorId: Schema.String },
   SelectMessage: { messageIndex: Schema.Number },
   SelectNote: { noteIndex: Schema.Number },
+  SelectBox: { boxIndex: Schema.Number },
+  SelectFragment: { fragmentIndex: Schema.Number },
   ClearSelection: {},
   HoverActor: { actorId: Schema.optional(Schema.String) },
   ArrowClickActor: { actorId: Schema.String },
   PlaceActor: {},
   PlaceFragment: { operator: Schema.Literals(["alt", "opt", "loop"]) },
   PlaceBox: {},
-  PlaceNoteOnActor: { actorId: Schema.String },
+  PlaceNoteOnActor: { actorId: Schema.String, afterMessageIndex: Schema.optional(Schema.Number) },
+  PlaceNoteAtY: {
+    actorId: Schema.optional(Schema.String),
+    svgX: Schema.Number,
+    svgY: Schema.Number,
+  },
+  MoveNoteHorizontal: { direction: Schema.Literals([-1, 1]) },
+  ResetBoxBounds: {},
   MutateArrowOp: { op: ArrowOpSchema },
   ToggleActivation: {},
   ToggleFocal: {},
   ReverseMessage: {},
   ReorderSelected: { direction: Schema.Literals([-1, 1]) },
   SetSelectedActorRole: { role: Schema.Literals(["focal", "backend", "store", "external", "input", "optional", "security"]) },
+  SetSelectedFragmentOperator: { operator: Schema.Literals(["alt", "opt", "loop"]) },
   ChangedLabelDraft: { value: Schema.String },
   CommitLabelDraft: {},
   DeleteSelected: {},
@@ -474,6 +865,32 @@ const Message = UiSchema.TaggedEnum({
     dx: Schema.Number,
     dy: Schema.Number,
   },
+  DragEndpointMoved: {
+    messageIndex: Schema.Number,
+    end: Schema.Literals(["from", "to"]),
+    svgX: Schema.Number,
+    svgY: Schema.Number,
+  },
+  DragActorMoved: {
+    actorId: Schema.String,
+    svgX: Schema.Number,
+  },
+  DragMessageMoved: {
+    messageIndex: Schema.Number,
+    svgY: Schema.Number,
+  },
+  DragNoteMoved: {
+    noteIndex: Schema.Number,
+    svgX: Schema.Number,
+    svgY: Schema.Number,
+  },
+  DragBoxResizeMoved: {
+    boxIndex: Schema.Number,
+    handle: Schema.Literals(["nw", "n", "ne", "e", "se", "s", "sw", "w"]),
+    svgX: Schema.Number,
+    svgY: Schema.Number,
+  },
+  DragEnded: {},
   TriggerExport: { kind: ExportKindSchema },
   CompletedExport: { toast: Schema.String },
   ClearToast: {},
@@ -683,6 +1100,12 @@ const getDraftForSelection = (source: string, selection: CanvasSelection): strin
   if (selection._tag === "Note") {
     return idx.notes.find((n) => n.noteIndex === selection.noteIndex)?.text ?? "";
   }
+  if (selection._tag === "Box") {
+    return idx.boxes.find((b) => b.boxIndex === selection.boxIndex)?.label ?? "";
+  }
+  if (selection._tag === "Fragment") {
+    return idx.fragments.find((f) => f.fragmentIndex === selection.fragmentIndex)?.label ?? "";
+  }
   return "";
 };
 
@@ -696,6 +1119,12 @@ const getSyncedLineForSelection = (source: string, selection: CanvasSelection): 
   }
   if (selection._tag === "Note") {
     return idx.notes.find((n) => n.noteIndex === selection.noteIndex)?.line;
+  }
+  if (selection._tag === "Box") {
+    return idx.boxes.find((b) => b.boxIndex === selection.boxIndex)?.startLine;
+  }
+  if (selection._tag === "Fragment") {
+    return idx.fragments.find((f) => f.fragmentIndex === selection.fragmentIndex)?.startLine;
   }
   return undefined;
 };
@@ -765,6 +1194,7 @@ export const ArcDiagramApp = Html.component({
       tool: "select",
       arrowOp: "->>",
       selection: { _tag: "None" },
+      activeDrag: { _tag: "None" },
       arrowFromActorId: undefined,
       hoveredActorId: undefined,
       syncedLine: undefined,
@@ -811,7 +1241,11 @@ export const ArcDiagramApp = Html.component({
             ? { _tag: "Message", messageIndex: el.messageIndex }
             : el?.kind === "note"
               ? { _tag: "Note", noteIndex: el.noteIndex }
-              : { _tag: "None" };
+              : el?.kind === "box"
+                ? { _tag: "Box", boxIndex: el.boxIndex }
+                : el?.kind === "fragment"
+                  ? { _tag: "Fragment", fragmentIndex: el.fragmentIndex }
+                  : { _tag: "None" };
 
       const nextModel: Model = {
         ...$.model,
@@ -834,7 +1268,11 @@ export const ArcDiagramApp = Html.component({
             ? { _tag: "Message", messageIndex: el.messageIndex }
             : el?.kind === "note"
               ? { _tag: "Note", noteIndex: el.noteIndex }
-              : $.model.selection;
+              : el?.kind === "box"
+                ? { _tag: "Box", boxIndex: el.boxIndex }
+                : el?.kind === "fragment"
+                  ? { _tag: "Fragment", fragmentIndex: el.fragmentIndex }
+                  : $.model.selection;
       return $.evolve({
         syncedLine: line,
         selection,
@@ -998,6 +1436,26 @@ export const ArcDiagramApp = Html.component({
       });
     },
 
+    SelectBox: ($, { boxIndex }) => {
+      const selection: CanvasSelection = { _tag: "Box", boxIndex };
+      return $.evolve({
+        selection,
+        syncedLine: getSyncedLineForSelection($.model.source, selection),
+        labelDraft: getDraftForSelection($.model.source, selection),
+        popover: "none",
+      });
+    },
+
+    SelectFragment: ($, { fragmentIndex }) => {
+      const selection: CanvasSelection = { _tag: "Fragment", fragmentIndex };
+      return $.evolve({
+        selection,
+        syncedLine: getSyncedLineForSelection($.model.source, selection),
+        labelDraft: getDraftForSelection($.model.source, selection),
+        popover: "none",
+      });
+    },
+
     ClearSelection: ($) =>
       $.evolve({
         selection: { _tag: "None" },
@@ -1074,11 +1532,9 @@ export const ArcDiagramApp = Html.component({
       return $.set(nextModel).run(issueRender(nextModel, res.source));
     },
 
-    PlaceNoteOnActor: ($, { actorId }) => {
-      const res = insertNote($.model.source, actorId);
-      const idx = indexMermaidSequence(res.source);
-      const noteIndex = Math.max(0, idx.notes.length - 1);
-      const selection: CanvasSelection = { _tag: "Note", noteIndex };
+    PlaceNoteOnActor: ($, { actorId, afterMessageIndex }) => {
+      const res = insertNote($.model.source, actorId, "Add note details", afterMessageIndex);
+      const selection: CanvasSelection = { _tag: "Note", noteIndex: res.noteIndex };
       const nextModel: Model = {
         ...$.model,
         ...pushSourceChange($.model, res.source),
@@ -1088,6 +1544,57 @@ export const ArcDiagramApp = Html.component({
         labelDraft: getDraftForSelection(res.source, selection),
       };
       return $.set(nextModel).run(issueRender(nextModel, res.source));
+    },
+
+    PlaceNoteAtY: ($, { actorId, svgX, svgY }) => {
+      let resolvedActorId = actorId ?? "";
+      let afterMessageIndex: number | undefined = undefined;
+      if (latestRenderedDiagram?.kind === "sequence") {
+        const layout = latestRenderedDiagram.layout;
+        if (resolvedActorId.length === 0 && layout.actors.length > 0) {
+          let bestDist = Number.POSITIVE_INFINITY;
+          for (const a of layout.actors) {
+            const d = Math.abs(a.cx - svgX);
+            if (d < bestDist) {
+              bestDist = d;
+              resolvedActorId = a.actor.id;
+            }
+          }
+        }
+        afterMessageIndex = 0;
+        for (const m of layout.messages) {
+          if (svgY >= m.y) {
+            afterMessageIndex = m.index;
+          }
+        }
+      }
+      const res = insertNote($.model.source, resolvedActorId, "Add note details", afterMessageIndex);
+      const selection: CanvasSelection = { _tag: "Note", noteIndex: res.noteIndex };
+      const nextModel: Model = {
+        ...$.model,
+        ...pushSourceChange($.model, res.source),
+        tool: "select",
+        selection,
+        syncedLine: res.line,
+        labelDraft: getDraftForSelection(res.source, selection),
+      };
+      return $.set(nextModel).run(issueRender(nextModel, res.source));
+    },
+
+    ResetBoxBounds: ($) => {
+      if ($.model.selection._tag !== "Box") return $.model;
+      const nextSource = clearBoxBounds($.model.source, $.model.selection.boxIndex);
+      if (nextSource === $.model.source) return $.model;
+      const nextModel: Model = { ...$.model, ...pushSourceChange($.model, nextSource) };
+      return $.set(nextModel).run(issueRender(nextModel, nextSource));
+    },
+
+    MoveNoteHorizontal: ($, { direction }) => {
+      if ($.model.selection._tag !== "Note") return $.model;
+      const nextSource = moveNoteHorizontal($.model.source, $.model.selection.noteIndex, direction);
+      if (nextSource === $.model.source) return $.model;
+      const nextModel: Model = { ...$.model, ...pushSourceChange($.model, nextSource) };
+      return $.set(nextModel).run(issueRender(nextModel, nextSource));
     },
 
     MutateArrowOp: ($, { op }) => {
@@ -1142,12 +1649,31 @@ export const ArcDiagramApp = Html.component({
         };
         return $.set(nextModel).run(issueRender(nextModel, nextSource));
       }
+      if ($.model.selection._tag === "Note") {
+        const res = moveNoteVertical($.model.source, $.model.selection.noteIndex, direction);
+        if (res.source === $.model.source) return $.model;
+        const selection: CanvasSelection = { _tag: "Note", noteIndex: res.newNoteIndex };
+        const nextModel: Model = {
+          ...$.model,
+          ...pushSourceChange($.model, res.source),
+          selection,
+          syncedLine: getSyncedLineForSelection(res.source, selection),
+        };
+        return $.set(nextModel).run(issueRender(nextModel, res.source));
+      }
       return $.model;
     },
 
     SetSelectedActorRole: ($, { role }) => {
       if ($.model.selection._tag !== "Actor") return $.model;
       const nextSource = setActorRole($.model.source, $.model.selection.actorId, role);
+      const nextModel: Model = { ...$.model, ...pushSourceChange($.model, nextSource) };
+      return $.set(nextModel).run(issueRender(nextModel, nextSource));
+    },
+
+    SetSelectedFragmentOperator: ($, { operator }) => {
+      if ($.model.selection._tag !== "Fragment") return $.model;
+      const nextSource = setFragmentOperator($.model.source, $.model.selection.fragmentIndex, operator);
       const nextModel: Model = { ...$.model, ...pushSourceChange($.model, nextSource) };
       return $.set(nextModel).run(issueRender(nextModel, nextSource));
     },
@@ -1164,6 +1690,10 @@ export const ArcDiagramApp = Html.component({
         nextSource = renameActor($.model.source, $.model.selection.actorId, draft);
       } else if ($.model.selection._tag === "Note") {
         nextSource = renameNote($.model.source, $.model.selection.noteIndex, draft);
+      } else if ($.model.selection._tag === "Box") {
+        nextSource = renameBox($.model.source, $.model.selection.boxIndex, draft);
+      } else if ($.model.selection._tag === "Fragment") {
+        nextSource = renameFragment($.model.source, $.model.selection.fragmentIndex, draft);
       }
       if (nextSource === $.model.source) return $.model;
       const nextModel: Model = { ...$.model, ...pushSourceChange($.model, nextSource) };
@@ -1178,6 +1708,10 @@ export const ArcDiagramApp = Html.component({
         nextSource = deleteActor($.model.source, $.model.selection.actorId);
       } else if ($.model.selection._tag === "Note") {
         nextSource = deleteNote($.model.source, $.model.selection.noteIndex);
+      } else if ($.model.selection._tag === "Box") {
+        nextSource = unwrapBox($.model.source, $.model.selection.boxIndex);
+      } else if ($.model.selection._tag === "Fragment") {
+        nextSource = unwrapFragment($.model.source, $.model.selection.fragmentIndex);
       }
       if (nextSource === $.model.source) return $.model;
       const nextModel: Model = {
@@ -1238,6 +1772,239 @@ export const ArcDiagramApp = Html.component({
       const nextPanX = Math.round(($.model.panX * ratio + focalX * (1 - ratio) + dx) * 100) / 100;
       const nextPanY = Math.round(($.model.panY * ratio + focalY * (1 - ratio) + dy) * 100) / 100;
       return $.evolve({ zoom: nextZoom, panX: nextPanX, panY: nextPanY });
+    },
+
+    DragEndpointMoved: ($, { messageIndex, end, svgX, svgY }) => {
+      if (latestRenderedDiagram?.kind !== "sequence") return $.model;
+      let nearestId: string | undefined = undefined;
+      let nearestDist = Number.POSITIVE_INFINITY;
+      for (const a of latestRenderedDiagram.layout.actors) {
+        const d = Math.abs(a.cx - svgX);
+        if (d < nearestDist) {
+          nearestDist = d;
+          nearestId = a.actor.id;
+        }
+      }
+      return $.evolve({
+        activeDrag: {
+          _tag: "Endpoint",
+          messageIndex,
+          end,
+          svgX,
+          svgY,
+          snapActorId: nearestDist <= 140 ? nearestId : undefined,
+        },
+      });
+    },
+
+    DragActorMoved: ($, { actorId, svgX }) => {
+      if (latestRenderedDiagram?.kind !== "sequence") return $.model;
+      const actors = latestRenderedDiagram.layout.actors;
+      let targetIndex = 0;
+      let bestDist = Number.POSITIVE_INFINITY;
+      for (let i = 0; i < actors.length; i++) {
+        const d = Math.abs(actors[i]!.cx - svgX);
+        if (d < bestDist) {
+          bestDist = d;
+          targetIndex = i;
+        }
+      }
+      return $.evolve({
+        activeDrag: { _tag: "Actor", actorId, svgX, targetIndex },
+      });
+    },
+
+    DragMessageMoved: ($, { messageIndex, svgY }) => {
+      if (latestRenderedDiagram?.kind !== "sequence") return $.model;
+      const msgs = latestRenderedDiagram.layout.messages;
+      let targetMessageIndex = messageIndex;
+      let bestDist = Number.POSITIVE_INFINITY;
+      for (const m of msgs) {
+        const d = Math.abs(m.y - svgY);
+        if (d < bestDist) {
+          bestDist = d;
+          targetMessageIndex = m.index;
+        }
+      }
+      return $.evolve({
+        activeDrag: { _tag: "Message", messageIndex, svgY, targetMessageIndex },
+      });
+    },
+
+    DragNoteMoved: ($, { noteIndex, svgX, svgY }) => {
+      if (latestRenderedDiagram?.kind !== "sequence") return $.model;
+      const layout = latestRenderedDiagram.layout;
+      let targetActorId = layout.actors[0]?.actor.id ?? "";
+      let bestActorDist = Number.POSITIVE_INFINITY;
+      for (const a of layout.actors) {
+        const d = Math.abs(a.cx - svgX);
+        if (d < bestActorDist) {
+          bestActorDist = d;
+          targetActorId = a.actor.id;
+        }
+      }
+      // Compute timeline slot (0 = before first message, k = after message k)
+      let afterMessageIndex = 0;
+      let guideY = layout.lifelineTopY + 24;
+      for (const m of layout.messages) {
+        if (svgY >= m.y) {
+          afterMessageIndex = m.index;
+          guideY = m.y + 24;
+        }
+      }
+      return $.evolve({
+        activeDrag: {
+          _tag: "Note",
+          noteIndex,
+          svgX,
+          svgY,
+          targetActorId,
+          afterMessageIndex,
+          guideY,
+        },
+      });
+    },
+
+    DragBoxResizeMoved: ($, { boxIndex, handle, svgX, svgY }) => {
+      if (latestRenderedDiagram?.kind !== "sequence") return $.model;
+      const box = latestRenderedDiagram.layout.boxes[boxIndex];
+      if (box === undefined) return $.model;
+
+      const minW = 80;
+      const minH = 48;
+      let left = box.x;
+      let right = box.x + box.width;
+      let top = box.y;
+      let bottom = box.y + box.height;
+
+      if (handle === "w" || handle === "nw" || handle === "sw") {
+        left = Math.max(8, Math.min(svgX, right - minW));
+      }
+      if (handle === "e" || handle === "ne" || handle === "se") {
+        right = Math.max(left + minW, svgX);
+      }
+      if (handle === "n" || handle === "nw" || handle === "ne") {
+        top = Math.max(8, Math.min(svgY, bottom - minH));
+      }
+      if (handle === "s" || handle === "sw" || handle === "se") {
+        bottom = Math.max(top + minH, svgY);
+      }
+
+      return $.evolve({
+        activeDrag: {
+          _tag: "BoxResize",
+          boxIndex,
+          handle,
+          x: Math.round(left),
+          y: Math.round(top),
+          width: Math.round(right - left),
+          height: Math.round(bottom - top),
+        },
+      });
+    },
+
+    DragEnded: ($) => {
+      const drag = $.model.activeDrag;
+      if (drag._tag === "None") return $.model;
+
+      if (drag._tag === "Endpoint") {
+        if (drag.snapActorId === undefined) {
+          return $.evolve({ activeDrag: { _tag: "None" } });
+        }
+        const nextSource = retargetMessageEndpoint(
+          $.model.source,
+          drag.messageIndex,
+          drag.end,
+          drag.snapActorId,
+        );
+        if (nextSource === $.model.source) {
+          return $.evolve({ activeDrag: { _tag: "None" } });
+        }
+        const selection: CanvasSelection = { _tag: "Message", messageIndex: drag.messageIndex };
+        const nextModel: Model = {
+          ...$.model,
+          ...pushSourceChange($.model, nextSource),
+          activeDrag: { _tag: "None" },
+          selection,
+          syncedLine: getSyncedLineForSelection(nextSource, selection),
+          labelDraft: getDraftForSelection(nextSource, selection),
+        };
+        return $.set(nextModel).run(issueRender(nextModel, nextSource));
+      }
+
+      if (drag._tag === "Actor") {
+        const nextSource = moveActorToIndex($.model.source, drag.actorId, drag.targetIndex);
+        if (nextSource === $.model.source) {
+          return $.evolve({ activeDrag: { _tag: "None" } });
+        }
+        const selection: CanvasSelection = { _tag: "Actor", actorId: drag.actorId };
+        const nextModel: Model = {
+          ...$.model,
+          ...pushSourceChange($.model, nextSource),
+          activeDrag: { _tag: "None" },
+          selection,
+          syncedLine: getSyncedLineForSelection(nextSource, selection),
+          labelDraft: getDraftForSelection(nextSource, selection),
+        };
+        return $.set(nextModel).run(issueRender(nextModel, nextSource));
+      }
+
+      if (drag._tag === "Message") {
+        const res = moveMessageToIndex($.model.source, drag.messageIndex, drag.targetMessageIndex);
+        if (res.source === $.model.source) {
+          return $.evolve({ activeDrag: { _tag: "None" } });
+        }
+        const selection: CanvasSelection = { _tag: "Message", messageIndex: res.newIndex };
+        const nextModel: Model = {
+          ...$.model,
+          ...pushSourceChange($.model, res.source),
+          activeDrag: { _tag: "None" },
+          selection,
+          syncedLine: getSyncedLineForSelection(res.source, selection),
+          labelDraft: getDraftForSelection(res.source, selection),
+        };
+        return $.set(nextModel).run(issueRender(nextModel, res.source));
+      }
+
+      if (drag._tag === "Note") {
+        const res = moveNoteToPosition(
+          $.model.source,
+          drag.noteIndex,
+          drag.targetActorId,
+          drag.afterMessageIndex,
+        );
+        const selection: CanvasSelection = { _tag: "Note", noteIndex: res.newNoteIndex };
+        const nextModel: Model = {
+          ...$.model,
+          ...pushSourceChange($.model, res.source),
+          activeDrag: { _tag: "None" },
+          selection,
+          syncedLine: getSyncedLineForSelection(res.source, selection),
+          labelDraft: getDraftForSelection(res.source, selection),
+        };
+        return $.set(nextModel).run(issueRender(nextModel, res.source));
+      }
+
+      if (drag._tag === "BoxResize") {
+        const nextSource = setBoxBounds($.model.source, drag.boxIndex, {
+          x: drag.x,
+          y: drag.y,
+          width: drag.width,
+          height: drag.height,
+        });
+        const selection: CanvasSelection = { _tag: "Box", boxIndex: drag.boxIndex };
+        const nextModel: Model = {
+          ...$.model,
+          ...pushSourceChange($.model, nextSource),
+          activeDrag: { _tag: "None" },
+          selection,
+          syncedLine: getSyncedLineForSelection(nextSource, selection),
+          labelDraft: getDraftForSelection(nextSource, selection),
+        };
+        return $.set(nextModel).run(issueRender(nextModel, nextSource));
+      }
+
+      return $.evolve({ activeDrag: { _tag: "None" } });
     },
 
     TriggerExport: ($, { kind }) => {
@@ -1327,11 +2094,14 @@ export const ArcDiagramApp = Html.component({
                 ? { fromActorId: model.arrowFromActorId, y: rendered.layout.lifelineTopY + 52 }
                 : undefined,
             hoveredActorId: model.hoveredActorId,
+            activeDrag: model.activeDrag as ActiveCanvasDrag,
           },
           {
             onSelectActor: (actorId) => Message.SelectActor({ actorId }),
             onSelectMessage: (messageIndex) => Message.SelectMessage({ messageIndex }),
             onSelectNote: (noteIndex) => Message.SelectNote({ noteIndex }),
+            onSelectBox: (boxIndex) => Message.SelectBox({ boxIndex }),
+            onSelectFragment: (fragmentIndex) => Message.SelectFragment({ fragmentIndex }),
             onClearSelection: () => Message.ClearSelection(),
             onArrowClickActor: (actorId) => Message.ArrowClickActor({ actorId }),
             onHoverActor: (actorId) => Message.HoverActor({ actorId }),
@@ -1503,9 +2273,100 @@ export const ArcDiagramApp = Html.component({
               ({ key }) => (key === "Enter" ? Message.CommitLabelDraft() : undefined),
               { preventDefault: true },
             ),
+          h.span.class("pill-sep"),
+          h.button
+            .class("icon-btn")
+            .attr("title", "Move note up")
+            .attr("aria-label", "Move note up")
+            .on("click", Message.ReorderSelected({ direction: -1 }))
+            .children(Icons.ChevronUpIcon(h)),
+          h.button
+            .class("icon-btn")
+            .attr("title", "Move note down")
+            .attr("aria-label", "Move note down")
+            .on("click", Message.ReorderSelected({ direction: 1 }))
+            .children(Icons.ChevronDownIcon(h)),
+          h.button
+            .class("icon-btn")
+            .attr("title", "Move note to previous actor")
+            .attr("aria-label", "Move note left")
+            .on("click", Message.MoveNoteHorizontal({ direction: -1 }))
+            .children(Icons.ChevronLeftIcon(h)),
+          h.button
+            .class("icon-btn")
+            .attr("title", "Move note to next actor")
+            .attr("aria-label", "Move note right")
+            .on("click", Message.MoveNoteHorizontal({ direction: 1 }))
+            .children(Icons.ChevronRightIcon(h)),
           h.button
             .class("icon-btn is-danger")
             .attr("title", "Delete note")
+            .attr("aria-label", "Delete note")
+            .on("click", Message.DeleteSelected())
+            .children(Icons.TrashIcon(h)),
+        );
+      }
+
+      if (sel._tag === "Box") {
+        const boxLayout =
+          latestRenderedDiagram?.kind === "sequence"
+            ? latestRenderedDiagram.layout.boxes[sel.boxIndex]
+            : undefined;
+        return h.div.class("floating-pill sub-pill").children(
+          h.span.class("type-badge").children("BOX"),
+          h.input
+            .class("inline-label-input")
+            .attr("aria-label", "Box label")
+            .value(model.labelDraft)
+            .on("input", ({ value }) => Message.ChangedLabelDraft({ value }))
+            .on("blur", Message.CommitLabelDraft())
+            .on(
+              "keydown",
+              ({ key }) => (key === "Enter" ? Message.CommitLabelDraft() : undefined),
+              { preventDefault: true },
+            ),
+          boxLayout?.hasCustomBounds === true
+            ? h.button
+                .class("icon-btn")
+                .attr("title", "Reset box size to auto-fit")
+                .on("click", Message.ResetBoxBounds())
+                .children("Reset size")
+            : undefined,
+          h.button
+            .class("icon-btn is-danger")
+            .attr("title", "Ungroup box")
+            .attr("aria-label", "Ungroup box")
+            .on("click", Message.DeleteSelected())
+            .children(Icons.TrashIcon(h)),
+        );
+      }
+
+      if (sel._tag === "Fragment") {
+        const frag = seqIndex.fragments.find((f) => f.fragmentIndex === sel.fragmentIndex);
+        const op = frag?.operator ?? "loop";
+        return h.div.class("floating-pill sub-pill").children(
+          ...(["alt", "opt", "loop"] as const).map((item) =>
+            h.button
+              .class("icon-btn arrow-op-btn", op === item && "is-active")
+              .on("click", Message.SetSelectedFragmentOperator({ operator: item }))
+              .children(item),
+          ),
+          h.span.class("pill-sep"),
+          h.input
+            .class("inline-label-input")
+            .attr("aria-label", "Block label")
+            .value(model.labelDraft)
+            .on("input", ({ value }) => Message.ChangedLabelDraft({ value }))
+            .on("blur", Message.CommitLabelDraft())
+            .on(
+              "keydown",
+              ({ key }) => (key === "Enter" ? Message.CommitLabelDraft() : undefined),
+              { preventDefault: true },
+            ),
+          h.button
+            .class("icon-btn is-danger")
+            .attr("title", "Remove block wrapper")
+            .attr("aria-label", "Remove block wrapper")
             .on("click", Message.DeleteSelected())
             .children(Icons.TrashIcon(h)),
         );
@@ -1807,8 +2668,21 @@ export const ArcDiagramApp = Html.component({
               ? h.div
                   .class("mobile-canvas-stage", model.dots && "has-dots")
                   .onMount(
-                    CanvasViewportGestures({ isHandTool: model.tool === "hand" }).pipe(
-                      Mount.map((delta) => Message.ViewportCameraDelta(delta)),
+                    CanvasViewportGestures({
+                      isHandTool: model.tool === "hand",
+                      isSelectTool: model.tool === "select",
+                      isNoteTool: model.tool === "note",
+                    }).pipe(
+                      Mount.map((ev) => {
+                        if (ev._tag === "Camera") return Message.ViewportCameraDelta(ev);
+                        if (ev._tag === "DragEnd") return Message.DragEnded();
+                        if (ev._tag === "NotePlace") return Message.PlaceNoteAtY(ev);
+                        if (ev.kind === "endpoint") return Message.DragEndpointMoved(ev);
+                        if (ev.kind === "box-resize") return Message.DragBoxResizeMoved(ev);
+                        if (ev.kind === "actor") return Message.DragActorMoved(ev);
+                        if (ev.kind === "note") return Message.DragNoteMoved(ev);
+                        return Message.DragMessageMoved(ev);
+                      }),
                     ),
                   )
                   .children(
@@ -1934,8 +2808,21 @@ export const ArcDiagramApp = Html.component({
             "cursor-crosshair",
         )
         .onMount(
-          CanvasViewportGestures({ isHandTool: model.tool === "hand" }).pipe(
-            Mount.map((delta) => Message.ViewportCameraDelta(delta)),
+          CanvasViewportGestures({
+            isHandTool: model.tool === "hand",
+            isSelectTool: model.tool === "select",
+            isNoteTool: model.tool === "note",
+          }).pipe(
+            Mount.map((ev) => {
+              if (ev._tag === "Camera") return Message.ViewportCameraDelta(ev);
+              if (ev._tag === "DragEnd") return Message.DragEnded();
+              if (ev._tag === "NotePlace") return Message.PlaceNoteAtY(ev);
+              if (ev.kind === "endpoint") return Message.DragEndpointMoved(ev);
+              if (ev.kind === "box-resize") return Message.DragBoxResizeMoved(ev);
+              if (ev.kind === "actor") return Message.DragActorMoved(ev);
+              if (ev.kind === "note") return Message.DragNoteMoved(ev);
+              return Message.DragMessageMoved(ev);
+            }),
           ),
         )
         .children(

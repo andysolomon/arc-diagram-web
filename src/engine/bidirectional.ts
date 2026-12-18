@@ -46,6 +46,15 @@ export interface IndexedNoteLine {
 export interface IndexedFragmentLine {
   readonly fragmentIndex: number; // 0-based order
   readonly operator: string;
+  readonly indent: string;
+  readonly startLine: number; // 1-based
+  readonly endLine: number; // 1-based
+  readonly label: string;
+}
+
+export interface IndexedBoxLine {
+  readonly boxIndex: number; // 0-based order matching layout.boxes
+  readonly indent: string;
   readonly startLine: number; // 1-based
   readonly endLine: number; // 1-based
   readonly label: string;
@@ -57,6 +66,7 @@ export interface SequenceSourceIndex {
   readonly messages: ReadonlyArray<IndexedMessageLine>;
   readonly notes: ReadonlyArray<IndexedNoteLine>;
   readonly fragments: ReadonlyArray<IndexedFragmentLine>;
+  readonly boxes: ReadonlyArray<IndexedBoxLine>;
   readonly focalMessageLine?: number | undefined;
   readonly focalMessages: ReadonlyArray<number>;
 }
@@ -72,8 +82,9 @@ const MESSAGE_RE = new RegExp(
 );
 
 const NOTE_RE = /^(\s*)Note\s+(right of|left of|over)\s+([^:]+):\s*(.*)$/i;
+const BOX_OPEN_RE = /^(\s*)box(?:\s+(.*))?$/;
 const FRAGMENT_OPEN_RE = /^(\s*)(alt|opt|loop|par|critical|break|rect)\b(.*)$/;
-const FRAGMENT_END_RE = /^(\s*)end\s*$/;
+const BLOCK_END_RE = /^(\s*)end\s*$/;
 const ARC_ACTOR_RE = /^(\s*)%%\s*@arc\s+actor\s+([A-Za-z0-9_.-]+)\s+(.+)$/;
 const ARC_FOCAL_MSG_RE = /^(\s*)%%\s*@arc\s+focal-message\s*:\s*(.+)$/;
 
@@ -88,12 +99,11 @@ export const indexMermaidSequence = (source: string): SequenceSourceIndex => {
   const messages: Array<IndexedMessageLine> = [];
   const notes: Array<IndexedNoteLine> = [];
   const fragments: Array<IndexedFragmentLine> = [];
-  const fragmentStack: Array<{
-    readonly fragmentIndex: number;
-    readonly operator: string;
-    readonly startLine: number;
-    readonly label: string;
-  }> = [];
+  const boxes: Array<IndexedBoxLine> = [];
+  const blockStack: Array<
+    | { readonly kind: "fragment"; readonly index: number }
+    | { readonly kind: "box"; readonly index: number }
+  > = [];
 
   let focalMessageLine: number | undefined = undefined;
   const focalMessages: Array<number> = [];
@@ -171,32 +181,48 @@ export const indexMermaidSequence = (source: string): SequenceSourceIndex => {
       continue;
     }
 
-    const fragOpen = FRAGMENT_OPEN_RE.exec(raw);
-    if (fragOpen !== null && fragOpen[2] !== undefined) {
-      const idx = fragments.length;
-      const entry = {
-        fragmentIndex: idx,
-        operator: fragOpen[2],
-        startLine: lineNo,
-        label: (fragOpen[3] ?? "").trim(),
-      };
-      fragments.push({
-        fragmentIndex: idx,
-        operator: entry.operator,
+    const boxOpen = BOX_OPEN_RE.exec(raw);
+    if (boxOpen !== null) {
+      const idx = boxes.length;
+      boxes.push({
+        boxIndex: idx,
+        indent: boxOpen[1] ?? "",
         startLine: lineNo,
         endLine: lineNo,
-        label: entry.label,
+        label: (boxOpen[2] ?? "").trim(),
       });
-      fragmentStack.push(entry);
+      blockStack.push({ kind: "box", index: idx });
       continue;
     }
 
-    if (FRAGMENT_END_RE.test(raw)) {
-      const open = fragmentStack.pop();
+    const fragOpen = FRAGMENT_OPEN_RE.exec(raw);
+    if (fragOpen !== null && fragOpen[2] !== undefined) {
+      const idx = fragments.length;
+      fragments.push({
+        fragmentIndex: idx,
+        operator: fragOpen[2],
+        indent: fragOpen[1] ?? "",
+        startLine: lineNo,
+        endLine: lineNo,
+        label: (fragOpen[3] ?? "").trim(),
+      });
+      blockStack.push({ kind: "fragment", index: idx });
+      continue;
+    }
+
+    if (BLOCK_END_RE.test(raw)) {
+      const open = blockStack.pop();
       if (open !== undefined) {
-        const existing = fragments[open.fragmentIndex];
-        if (existing !== undefined) {
-          fragments[open.fragmentIndex] = { ...existing, endLine: lineNo };
+        if (open.kind === "fragment") {
+          const existing = fragments[open.index];
+          if (existing !== undefined) {
+            fragments[open.index] = { ...existing, endLine: lineNo };
+          }
+        } else {
+          const existing = boxes[open.index];
+          if (existing !== undefined) {
+            boxes[open.index] = { ...existing, endLine: lineNo };
+          }
         }
       }
       continue;
@@ -243,6 +269,7 @@ export const indexMermaidSequence = (source: string): SequenceSourceIndex => {
     messages,
     notes,
     fragments,
+    boxes,
     focalMessageLine,
     focalMessages,
   };
@@ -252,7 +279,8 @@ export type SyncedElement =
   | { readonly kind: "actor"; readonly actorId: string; readonly line: number }
   | { readonly kind: "message"; readonly messageIndex: number; readonly line: number }
   | { readonly kind: "note"; readonly noteIndex: number; readonly line: number }
-  | { readonly kind: "fragment"; readonly fragmentIndex: number; readonly line: number };
+  | { readonly kind: "fragment"; readonly fragmentIndex: number; readonly line: number }
+  | { readonly kind: "box"; readonly boxIndex: number; readonly line: number };
 
 /**
  * Given a 1-based cursor line in the Mermaid editor, finds the matching canvas element.
@@ -269,6 +297,9 @@ export const findElementAtLine = (
 
   const actor = index.actors.find((a) => a.line === line || a.annotationLine === line);
   if (actor !== undefined) return { kind: "actor", actorId: actor.id, line };
+
+  const box = index.boxes.find((b) => b.startLine === line || b.endLine === line);
+  if (box !== undefined) return { kind: "box", boxIndex: box.boxIndex, line };
 
   const frag = index.fragments.find((f) => f.startLine === line || f.endLine === line);
   if (frag !== undefined) return { kind: "fragment", fragmentIndex: frag.fragmentIndex, line };
@@ -405,6 +436,144 @@ export const reorderMessage = (
   next[a.line - 1] = `${a.indent}${lineB.trimStart()}`;
   next[b.line - 1] = `${b.indent}${lineA.trimStart()}`;
   return { source: next.join("\n"), newIndex: b.index };
+};
+
+/**
+ * Ensures no message or `deactivate` line tries to deactivate a participant that isn't currently active,
+ * keeping Mermaid v13 strictly valid after dragging endpoints or reordering messages.
+ */
+const sanitizeActivations = (lines: Array<string>): Array<string> => {
+  const depth = new Map<string, number>();
+  const ACTIVATE_RE = /^(\s*)activate\s+([A-Za-z0-9_.-]+)\s*$/;
+  const DEACTIVATE_RE = /^(\s*)deactivate\s+([A-Za-z0-9_.-]+)\s*$/;
+
+  const out: Array<string> = [];
+  for (const raw of lines) {
+    const act = ACTIVATE_RE.exec(raw);
+    if (act !== null && act[2] !== undefined) {
+      depth.set(act[2], (depth.get(act[2]) ?? 0) + 1);
+      out.push(raw);
+      continue;
+    }
+    const deact = DEACTIVATE_RE.exec(raw);
+    if (deact !== null && deact[2] !== undefined) {
+      const cur = depth.get(deact[2]) ?? 0;
+      if (cur > 0) {
+        depth.set(deact[2], cur - 1);
+        out.push(raw);
+      }
+      continue;
+    }
+    const msg = MESSAGE_RE.exec(raw);
+    if (
+      msg !== null &&
+      msg[1] !== undefined &&
+      msg[2] !== undefined &&
+      msg[3] !== undefined &&
+      msg[4] !== undefined &&
+      msg[5] !== undefined &&
+      msg[6] !== undefined
+    ) {
+      const from = msg[2];
+      const mod = msg[4];
+      const to = msg[5];
+      if (mod === "+") {
+        depth.set(to, (depth.get(to) ?? 0) + 1);
+        out.push(raw);
+      } else if (mod === "-") {
+        const cur = depth.get(from) ?? 0;
+        if (cur > 0) {
+          depth.set(from, cur - 1);
+          out.push(raw);
+        } else {
+          out.push(`${msg[1]}${from}${msg[3]}${to}: ${msg[6]}`);
+        }
+      } else {
+        out.push(raw);
+      }
+      continue;
+    }
+    out.push(raw);
+  }
+  return out;
+};
+
+/**
+ * Reconnects either the source ("from") or target ("to") endpoint of a message to any actor
+ * (including creating or breaking a self-loop) while keeping Mermaid activations valid.
+ */
+export const retargetMessageEndpoint = (
+  source: string,
+  messageIndex: number,
+  end: "from" | "to",
+  newActorId: string,
+): string => {
+  const idx = indexMermaidSequence(source);
+  const target = idx.messages.find((m) => m.index === messageIndex);
+  if (target === undefined) return source;
+  if (end === "from" && target.from === newActorId) return source;
+  if (end === "to" && target.to === newActorId) return source;
+
+  const next = [...idx.lines];
+  const nextFrom = end === "from" ? newActorId : target.from;
+  const nextTo = end === "to" ? newActorId : target.to;
+  // Self-loops shouldn't carry +/- activation shorthands
+  const nextMod = nextFrom === nextTo ? "" : target.activationModifier;
+  next[target.line - 1] = rebuildMessageLine(target, {
+    from: nextFrom,
+    to: nextTo,
+    activationModifier: nextMod,
+  });
+  return sanitizeActivations(next).join("\n");
+};
+
+/**
+ * Moves a message directly to another 1-based message slot (`targetMessageIndex`).
+ */
+export const moveMessageToIndex = (
+  source: string,
+  fromMessageIndex: number,
+  targetMessageIndex: number,
+): { readonly source: string; readonly newIndex: number } => {
+  if (fromMessageIndex === targetMessageIndex) {
+    return { source, newIndex: fromMessageIndex };
+  }
+  let cur = source;
+  let curIdx = fromMessageIndex;
+  const step: -1 | 1 = targetMessageIndex > fromMessageIndex ? 1 : -1;
+  while (curIdx !== targetMessageIndex) {
+    const res = reorderMessage(cur, curIdx, step);
+    if (res.newIndex === curIdx) break;
+    cur = res.source;
+    curIdx = res.newIndex;
+  }
+  const sanitized = sanitizeActivations(cur.split(/\r?\n/)).join("\n");
+  return { source: sanitized, newIndex: curIdx };
+};
+
+/**
+ * Moves an actor column directly to `targetColumnIndex` (0-based) by stepping its participant declaration.
+ */
+export const moveActorToIndex = (
+  source: string,
+  actorId: string,
+  targetColumnIndex: number,
+): string => {
+  const idx = indexMermaidSequence(source);
+  const currentPos = idx.actors.findIndex((a) => a.id === actorId);
+  if (currentPos < 0 || targetColumnIndex < 0 || targetColumnIndex >= idx.actors.length) {
+    return source;
+  }
+  if (currentPos === targetColumnIndex) return source;
+  let cur = source;
+  const dir: -1 | 1 = targetColumnIndex > currentPos ? 1 : -1;
+  const steps = Math.abs(targetColumnIndex - currentPos);
+  for (let s = 0; s < steps; s++) {
+    const next = reorderActor(cur, actorId, dir);
+    if (next === cur) break;
+    cur = next;
+  }
+  return cur;
 };
 
 /**
@@ -683,22 +852,145 @@ export const insertActorBox = (
 };
 
 /**
- * Inserts a Mermaid Note over an actor.
+ * Inserts a Mermaid Note over an actor at a specific timeline slot:
+ * - `afterMessageIndex === 0`: before the first message
+ * - `afterMessageIndex > 0`: right after message `afterMessageIndex`
+ * - `undefined`: at the bottom of the sequence
  */
 export const insertNote = (
   source: string,
   actorId: string,
   text = "Add note details",
-): { readonly source: string; readonly line: number } => {
+  afterMessageIndex?: number | undefined,
+): { readonly source: string; readonly line: number; readonly noteIndex: number } => {
   const idx = indexMermaidSequence(source);
   const next = [...idx.lines];
   let insertAt = next.length;
-  while (insertAt > 0 && (next[insertAt - 1] ?? "").trim() === "") {
-    insertAt -= 1;
+  let indent = "  ";
+
+  if (afterMessageIndex === 0 && idx.messages.length > 0) {
+    const first = idx.messages[0]!;
+    insertAt = first.line - 1;
+    indent = first.indent;
+  } else if (afterMessageIndex !== undefined && afterMessageIndex > 0) {
+    const anchor = idx.messages.find((m) => m.index === afterMessageIndex);
+    if (anchor !== undefined) {
+      insertAt = anchor.line;
+      indent = anchor.indent;
+    }
+  } else {
+    while (insertAt > 0 && (next[insertAt - 1] ?? "").trim() === "") {
+      insertAt -= 1;
+    }
   }
+
   const targetId = actorId || idx.actors[0]?.id || "A";
-  next.splice(insertAt, 0, `  Note over ${targetId}: ${text}`);
-  return { source: next.join("\n"), line: insertAt + 1 };
+  next.splice(insertAt, 0, `${indent}Note over ${targetId}: ${text}`);
+  const nextSource = next.join("\n");
+  const insertedLine = insertAt + 1;
+  const newIdx = indexMermaidSequence(nextSource);
+  const noteIndex = Math.max(
+    0,
+    newIdx.notes.findIndex((n) => n.line === insertedLine),
+  );
+  return { source: nextSource, line: insertedLine, noteIndex };
+};
+
+/**
+ * Moves a Note one step up (`direction = -1`) or down (`direction = 1`) along the timeline.
+ */
+export const moveNoteVertical = (
+  source: string,
+  noteIndex: number,
+  direction: -1 | 1,
+): { readonly source: string; readonly newNoteIndex: number } => {
+  const idx = indexMermaidSequence(source);
+  const target = idx.notes.find((n) => n.noteIndex === noteIndex);
+  if (target === undefined) return { source, newNoteIndex: noteIndex };
+
+  const lines = [...idx.lines];
+  const curIdx = target.line - 1;
+  const noteLine = lines[curIdx]!;
+
+  // Find first body line (after sequenceDiagram & participant/box declarations)
+  let bodyStart = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i] ?? "";
+    if (
+      /^\s*sequenceDiagram\b/.test(raw) ||
+      /^\s*autonumber\b/.test(raw) ||
+      /^\s*%%/.test(raw) ||
+      PARTICIPANT_RE.test(raw) ||
+      BOX_OPEN_RE.test(raw)
+    ) {
+      bodyStart = i + 1;
+    }
+    if (idx.boxes.some((b) => b.endLine - 1 === i)) {
+      bodyStart = Math.max(bodyStart, i + 1);
+    }
+  }
+
+  let destIdx = curIdx + direction;
+  while (destIdx >= bodyStart && destIdx < lines.length && (lines[destIdx] ?? "").trim() === "") {
+    destIdx += direction;
+  }
+  if (destIdx < bodyStart || destIdx >= lines.length) {
+    return { source, newNoteIndex: noteIndex };
+  }
+
+  // Adjust indentation to match destination context
+  const destIndent = /^(\s*)/.exec(lines[destIdx] ?? "")?.[1] ?? "  ";
+  const movedLine = `${destIndent}${noteLine.trimStart()}`;
+  lines.splice(curIdx, 1);
+  lines.splice(destIdx, 0, movedLine);
+  const nextSource = lines.join("\n");
+  const newIdx = indexMermaidSequence(nextSource);
+  const newNoteIndex = Math.max(
+    0,
+    newIdx.notes.findIndex((n) => n.line === destIdx + 1),
+  );
+  return { source: nextSource, newNoteIndex };
+};
+
+/**
+ * Shifts a Note horizontally to the previous (`-1`) or next (`1`) actor lifeline.
+ */
+export const moveNoteHorizontal = (
+  source: string,
+  noteIndex: number,
+  direction: -1 | 1,
+): string => {
+  const idx = indexMermaidSequence(source);
+  const target = idx.notes.find((n) => n.noteIndex === noteIndex);
+  if (target === undefined || idx.actors.length === 0) return source;
+  const primaryId = target.participants.split(",")[0]?.trim() ?? "";
+  const curPos = idx.actors.findIndex((a) => a.id === primaryId);
+  if (curPos < 0) return source;
+  const nextPos = curPos + direction;
+  if (nextPos < 0 || nextPos >= idx.actors.length) return source;
+  const nextActorId = idx.actors[nextPos]!.id;
+  const next = [...idx.lines];
+  next[target.line - 1] = `${target.indent}Note over ${nextActorId}: ${target.text}`;
+  return next.join("\n");
+};
+
+/**
+ * Moves a Note directly to any actor lifeline AND any vertical timeline slot (`afterMessageIndex`).
+ */
+export const moveNoteToPosition = (
+  source: string,
+  noteIndex: number,
+  targetActorId: string,
+  afterMessageIndex: number,
+): { readonly source: string; readonly newNoteIndex: number } => {
+  const idx = indexMermaidSequence(source);
+  const target = idx.notes.find((n) => n.noteIndex === noteIndex);
+  if (target === undefined) return { source, newNoteIndex: noteIndex };
+
+  // Remove note first, then re-insert at the desired actor & vertical slot
+  const withoutNote = deleteNote(source, noteIndex);
+  const inserted = insertNote(withoutNote, targetActorId, target.text, afterMessageIndex);
+  return { source: inserted.source, newNoteIndex: inserted.noteIndex };
 };
 
 /**
@@ -724,5 +1016,160 @@ export const deleteNote = (source: string, noteIndex: number): string => {
   if (target === undefined) return source;
   const next = [...idx.lines];
   next.splice(target.line - 1, 1);
+  return next.join("\n");
+};
+
+/**
+ * Renames a Mermaid `box <label>` container by its 0-based box index.
+ */
+export const renameBox = (source: string, boxIndex: number, newLabel: string): string => {
+  const clean = newLabel.trim();
+  if (clean.length === 0) return source;
+  const idx = indexMermaidSequence(source);
+  const target = idx.boxes.find((b) => b.boxIndex === boxIndex);
+  if (target === undefined) return source;
+  const next = [...idx.lines];
+  next[target.startLine - 1] = `${target.indent}box ${clean}`;
+  return next.join("\n");
+};
+
+/**
+ * Unwraps a Mermaid `box ... end` group while preserving all participants inside it,
+ * and cleans up any `%% @arc box <boxIndex> ...` bounds override comment.
+ */
+export const unwrapBox = (source: string, boxIndex: number): string => {
+  const idx = indexMermaidSequence(source);
+  const target = idx.boxes.find((b) => b.boxIndex === boxIndex);
+  if (target === undefined) return source;
+  const next = [...idx.lines];
+  if (target.endLine > target.startLine) {
+    for (let lineIdx = target.startLine; lineIdx < target.endLine - 1; lineIdx++) {
+      const line = next[lineIdx] ?? "";
+      next[lineIdx] = line.startsWith("  ") ? line.slice(2) : line;
+    }
+    next.splice(target.endLine - 1, 1);
+  }
+  next.splice(target.startLine - 1, 1);
+  // Remove override for removed box and decrement higher box override indices
+  const boxOverrideRe = /^(\s*%%\s*@arc\s+box\s+)(\d+)(\s+.+)$/i;
+  const cleaned: Array<string> = [];
+  for (const line of next) {
+    const m = boxOverrideRe.exec(line);
+    if (m !== null) {
+      const n = Number.parseInt(m[2] ?? "", 10);
+      if (n === boxIndex) continue;
+      if (n > boxIndex) {
+        cleaned.push(`${m[1]}${n - 1}${m[3]}`);
+        continue;
+      }
+    }
+    cleaned.push(line);
+  }
+  return cleaned.join("\n");
+};
+
+export interface BoxBoundsInput {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+/**
+ * Sets or updates custom bounds for a Mermaid `box` via a valid `%% @arc box <idx> x=... y=... w=... h=...` comment.
+ */
+export const setBoxBounds = (
+  source: string,
+  boxIndex: number,
+  bounds: BoxBoundsInput,
+): string => {
+  const lines = source.split(/\r?\n/);
+  const x = Math.max(8, Math.round(bounds.x));
+  const y = Math.max(8, Math.round(bounds.y));
+  const w = Math.max(80, Math.round(bounds.width));
+  const h = Math.max(48, Math.round(bounds.height));
+  const lineText = `  %% @arc box ${boxIndex} x=${x} y=${y} w=${w} h=${h}`;
+  const exactRe = new RegExp(`^\\s*%%\\s*@arc\\s+box\\s+${boxIndex}\\s+`, "i");
+
+  for (let i = 0; i < lines.length; i++) {
+    if (exactRe.test(lines[i] ?? "")) {
+      lines[i] = lineText;
+      return lines.join("\n");
+    }
+  }
+
+  // Insert right after the last %% @arc line (or right after sequenceDiagram header)
+  let insertAt = 1;
+  for (let i = 0; i < lines.length; i++) {
+    const t = (lines[i] ?? "").trim();
+    if (/^sequenceDiagram\b/i.test(t)) {
+      insertAt = i + 1;
+    } else if (/^%%\s*@arc\b/i.test(t)) {
+      insertAt = i + 1;
+    }
+  }
+  lines.splice(insertAt, 0, lineText);
+  return lines.join("\n");
+};
+
+/**
+ * Removes custom bounds for a Mermaid `box` so it snaps back to automatic participant fit.
+ */
+export const clearBoxBounds = (source: string, boxIndex: number): string => {
+  const exactRe = new RegExp(`^\\s*%%\\s*@arc\\s+box\\s+${boxIndex}\\s+`, "i");
+  const lines = source.split(/\r?\n/);
+  const filtered = lines.filter((line) => !exactRe.test(line));
+  return filtered.length === lines.length ? source : filtered.join("\n");
+};
+
+/**
+ * Renames a fragment's guard label (`loop <label>`, `alt <label>`, `opt <label>`).
+ */
+export const renameFragment = (source: string, fragmentIndex: number, newLabel: string): string => {
+  const clean = newLabel.trim();
+  if (clean.length === 0) return source;
+  const idx = indexMermaidSequence(source);
+  const target = idx.fragments.find((f) => f.fragmentIndex === fragmentIndex);
+  if (target === undefined) return source;
+  const next = [...idx.lines];
+  next[target.startLine - 1] = `${target.indent}${target.operator} ${clean}`;
+  return next.join("\n");
+};
+
+/**
+ * Switches a fragment's operator (`alt`, `opt`, `loop`) while keeping its guard text.
+ */
+export const setFragmentOperator = (
+  source: string,
+  fragmentIndex: number,
+  operator: "alt" | "opt" | "loop",
+): string => {
+  const idx = indexMermaidSequence(source);
+  const target = idx.fragments.find((f) => f.fragmentIndex === fragmentIndex);
+  if (target === undefined) return source;
+  const next = [...idx.lines];
+  next[target.startLine - 1] =
+    target.label.length > 0
+      ? `${target.indent}${operator} ${target.label}`
+      : `${target.indent}${operator}`;
+  return next.join("\n");
+};
+
+/**
+ * Unwraps a fragment (`loop`/`opt`/`alt` ... `end`) while preserving inner statements.
+ */
+export const unwrapFragment = (source: string, fragmentIndex: number): string => {
+  const idx = indexMermaidSequence(source);
+  const target = idx.fragments.find((f) => f.fragmentIndex === fragmentIndex);
+  if (target === undefined) return source;
+  const next = [...idx.lines];
+  if (target.endLine > target.startLine) {
+    for (let lineIdx = target.startLine; lineIdx < target.endLine - 1; lineIdx++) {
+      const line = next[lineIdx] ?? "";
+      next[lineIdx] = line.startsWith("  ") ? line.slice(2) : line;
+    }
+    next.splice(target.endLine - 1, 1);
+  }
+  next.splice(target.startLine - 1, 1);
   return next.join("\n");
 };
