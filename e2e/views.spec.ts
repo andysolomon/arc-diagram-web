@@ -203,9 +203,19 @@ test("a reviewer keeps some changes, comments, and the agent gets exactly that",
   expect(answer?.message).toContain("Payment queue (Queue): Name it after the payments team");
   expect(answer?.message).toContain("Also:\n  Thanks");
 
+  // What was just sent stays on the page
+  await expect(page.getByRole("button", { name: "Drop: Remove Nightly reconcile" })).toHaveAttribute("aria-pressed", "true");
+
+  // Opened again the page does not know the answer, so it shows no choices that could pass for it.
   await page.reload();
   await expect(page.getByText("This review has been answered")).toBeVisible();
-  await expect(page.getByRole("button", { name: /^Drop: / }).first()).toBeDisabled();
+  await expect(page.getByText("This shows what Claude suggested, not what was kept.")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Remove Nightly reconcile" })).toBeVisible();
+  await expect(page.getByRole("button", { name: /^(Keep|Drop)/ })).toHaveCount(0);
+  await expect(page.getByLabel("Tell Claude anything else")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Result", exact: true })).toHaveCount(0);
+  await press(page.getByRole("button", { name: "Suggested", exact: true }), page);
+  await expect(node("Queue")).toBeVisible();
 });
 
 test("a new diagram, and one with no curated drawing, can be reviewed too", async ({ page, request }) => {

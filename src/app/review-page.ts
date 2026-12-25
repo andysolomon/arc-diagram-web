@@ -277,6 +277,8 @@ export const ReviewPage = Html.component({
     const kept = new Set(model.kept);
     const from = review.from.trim() || "Your agent";
     const answered = sent !== undefined;
+    /** Answered before this page opened. What was chosen is only told to the agent, so nothing here may look like a choice. */
+    const unknown = sent === "";
     const shown = parts === undefined || tab === "source" ? undefined : showParts(parts, tab, keptPart(plan.changes, kept));
     const pointed = plan.changes.find((c) => c.id === model.pointed);
     const resultSvg = kept.size === plan.changes.length ? opened.afterSvg : (model.result?.svg ?? "");
@@ -285,7 +287,7 @@ export const ReviewPage = Html.component({
       [
         ["before", "Today"],
         ["changes", "Changes"],
-        ["after", "Result"],
+        ["after", unknown ? "Suggested" : "Result"],
         ["source", "Mermaid"],
       ] as const
     ).filter(([t]) => (t === "before" ? !opened.isNew : t === "changes" ? parts !== undefined : true));
@@ -332,7 +334,7 @@ export const ReviewPage = Html.component({
           .class("review-tip")
           .children(opened.reason ?? (tab !== "source" && opened.things.length > 0 && !answered ? "Select a box to comment on it." : "")),
       ),
-      h.aside.attr("aria-label", "Your decision").children(
+      h.aside.attr("aria-label", unknown ? "Suggested changes" : "Your decision").children(
         h.ol.class("review-changes").children(
           ...plan.changes.map((c) => {
             const keeps = kept.has(c.id);
@@ -356,12 +358,12 @@ export const ReviewPage = Html.component({
                 h.div.children(
                   h.h2.children(c.title),
                   why !== "" ? h.p.children(why) : undefined,
-                  h.div.class("keep-drop").children(choice(true), choice(false)),
+                  unknown ? undefined : h.div.class("keep-drop").children(choice(true), choice(false)),
                 ),
               );
           }),
         ),
-        h.section.class("review-notes").children(
+        unknown ? undefined : h.section.class("review-notes").children(
           h.h2.children(h.label.attr("for", "review-more").children(`Tell ${from} anything else`)),
           model.comments.length > 0
             ? h.ol.children(
@@ -389,15 +391,15 @@ export const ReviewPage = Html.component({
           model.problem !== undefined ? h.p.class("share-failure").attr("role", "alert").children(model.problem) : undefined,
           answered
             ? h.div.class("review-done").attr("role", "status").children(
-                h.h2.children(sent === "" ? "This review has been answered" : `Sent to ${from}`),
+                h.h2.children(unknown ? "This review has been answered" : `Sent to ${from}`),
                 h.p.children(
-                  sent === ""
-                    ? "Only the first answer counts, so nothing here can be changed any more."
+                  unknown
+                    ? `This shows what ${from} suggested, not what was kept. Only the first answer counts, so nothing here can be changed any more.`
                     : kept.size === 0
                       ? `${review.file} stays as it is. You can close this page.`
                       : `${from} saves ${review.file} and carries on. You can close this page.`,
                 ),
-                sent !== "" ? h.pre.children(sent) : undefined,
+                unknown ? undefined : h.pre.children(sent),
               )
             : h.div.class("review-buttons").children(
                 h.button.class("btn").attr("type", "button").on("click", Message.ClickedAll()).children(kept.size > 0 ? "Drop all" : "Keep all"),
