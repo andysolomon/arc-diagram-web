@@ -82,7 +82,19 @@ import {
   setCuratedNodeRole,
   toggleCuratedFocalEdge,
   toggleCuratedFocalNode,
+  clearCuratedPin,
+  clearCuratedPins,
+  hasCuratedPins,
+  setCuratedPin,
 } from "../engine/curated-sync.ts";
+import type { ErLayout } from "../engine/diagrams/er/layout.ts";
+import type { FlowchartLayout } from "../engine/diagrams/flowchart/layout.ts";
+import {
+  clearSpot,
+  pinErLayout,
+  pinFlowchartLayout,
+  pinnableFlowNodes,
+} from "../engine/pinned-layout.ts";
 import {
   renderSvgToPngBlob,
   triggerBlobDownload,
@@ -92,6 +104,8 @@ import {
   buildExportArtifacts,
   renderLiveDiagram,
   type RenderedDiagram,
+  type RenderedErResult,
+  type RenderedFlowchartResult,
 } from "../engine/pipeline.ts";
 import {
   ACTOR_ROLES,
@@ -134,6 +148,7 @@ let latestRenderedDiagram: RenderedDiagram | undefined = undefined;
  * TLDRAW-STYLE VIEWPORT & DIRECT-DRAG GESTURE MOUNT
  * Supports:
  * - Dragging selected arrow endpoint handles to reconnect to any actor (mouse + touch)
+ * - Dragging a Flowchart node, State or ER entity to a new place, where it is pinned (mouse + touch)
  * - Dragging actor cards horizontally to reorder columns (mouse + touch)
  * - Dragging selected messages vertically to reorder steps (mouse + touch)
  * - Two-finger touch pinch-to-zoom (focal-point locked) + simultaneous two-finger pan
@@ -194,6 +209,16 @@ type StageGestureEvent =
       readonly svgY: number;
     }
   | {
+      readonly _tag: "DragMove";
+      readonly kind: "curated-node";
+      readonly nodeId: string;
+      readonly svgX: number;
+      readonly svgY: number;
+      /** Where the pointer was when it went down, so the node moves by as much as the pointer has. */
+      readonly startX: number;
+      readonly startY: number;
+    }
+  | {
       readonly _tag: "NotePlace";
       readonly actorId: string | undefined;
       readonly svgX: number;
@@ -206,6 +231,7 @@ type StageGestureEvent =
 type DragCandidate =
   | { readonly kind: "endpoint"; readonly messageIndex: number; readonly end: "from" | "to" }
   | { readonly kind: "curated-endpoint"; readonly edgeIndex: number; readonly end: "from" | "to" }
+  | { readonly kind: "curated-node"; readonly nodeId: string; readonly startX: number; readonly startY: number }
   | { readonly kind: "box-resize"; readonly boxIndex: number; readonly handle: BoxResizeHandle }
   | { readonly kind: "actor"; readonly actorId: string }
   | { readonly kind: "message"; readonly messageIndex: number }
@@ -302,7 +328,12 @@ const detectNearestHandleCandidate = (
   return best;
 };
 
-const detectDragCandidate = (target: EventTarget | null): DragCandidate | undefined => {
+const detectDragCandidate = (
+  target: EventTarget | null,
+  stageEl: HTMLElement,
+  clientX: number,
+  clientY: number,
+): DragCandidate | undefined => {
   if (!(target instanceof Element)) return undefined;
   const resizeEl = target.closest("[data-resize-handle]");
   if (resizeEl !== null) {
@@ -321,6 +352,11 @@ const detectDragCandidate = (target: EventTarget | null): DragCandidate | undefi
   if (curatedEndpointEl !== null) {
     const candidate = readCuratedEndpoint(curatedEndpointEl);
     if (candidate !== undefined) return candidate;
+  }
+  const curatedNodeId = target.closest("[data-curated-drag]")?.getAttribute("data-curated-drag");
+  if (curatedNodeId !== undefined && curatedNodeId !== null && curatedNodeId.length > 0) {
+    const pt = clientToSvg(stageEl, clientX, clientY);
+    if (pt !== undefined) return { kind: "curated-node", nodeId: curatedNodeId, startX: pt.x, startY: pt.y };
   }
   const handleEl = target.closest("[data-drag-handle]");
   if (handleEl !== null) {
@@ -443,6 +479,16 @@ const CanvasViewportGestures = Mount.makeStream(
                   svgX: pt.x,
                   svgY: pt.y,
                 });
+              } else if (candidate.kind === "curated-node") {
+                Queue.offerUnsafe(queue, {
+                  _tag: "DragMove",
+                  kind: "curated-node",
+                  nodeId: candidate.nodeId,
+                  svgX: pt.x,
+                  svgY: pt.y,
+                  startX: candidate.startX,
+                  startY: candidate.startY,
+                });
               } else if (candidate.kind === "actor") {
                 Queue.offerUnsafe(queue, {
                   _tag: "DragMove",
@@ -559,7 +605,7 @@ const CanvasViewportGestures = Mount.makeStream(
                 // Screen-space 34px grab radius ensures handles are effortless to grab at any zoom
                 touchDragCandidate = tools.select
                   ? (detectNearestHandleCandidate(el, t0.clientX, t0.clientY, 34) ??
-                    detectDragCandidate(target))
+                    detectDragCandidate(target, el, t0.clientX, t0.clientY))
                   : undefined;
                 touchDragLocked = isHandleCandidate(touchDragCandidate);
                 if (touchDragLocked && touchDragCandidate !== undefined) {
@@ -618,7 +664,9 @@ const CanvasViewportGestures = Mount.makeStream(
                     touchDragCandidate.kind === "message" &&
                     Math.abs(totalDy) > Math.abs(totalDx) * 0.85;
                   const wantsNote = touchDragCandidate.kind === "note";
-                  if (wantsActor || wantsMsg || wantsNote) {
+                  // A node on a laid-out canvas goes any way the finger does; a finger on empty canvas still pans.
+                  const wantsNode = touchDragCandidate.kind === "curated-node";
+                  if (wantsActor || wantsMsg || wantsNote || wantsNode) {
                     touchDragLocked = true;
                     touch1Moved = true;
                     ev.preventDefault();
@@ -702,7 +750,7 @@ const CanvasViewportGestures = Mount.makeStream(
               if (leftClick && tools.select && !spaceDown && !tools.hand) {
                 const cand =
                   detectNearestHandleCandidate(el, ev.clientX, ev.clientY, 14) ??
-                  detectDragCandidate(ev.target);
+                  detectDragCandidate(ev.target, el, ev.clientX, ev.clientY);
                 if (cand !== undefined) {
                   mouseDragCandidate = cand;
                   if (isHandleCandidate(cand)) {
@@ -722,7 +770,7 @@ const CanvasViewportGestures = Mount.makeStream(
               }
 
               // On Sequence canvas, follow tldraw pan model (Hand tool, Space+drag, middle-click).
-              // On ELK-laid-out Flowchart/State/ER & fallback (no node drag), left-drag also pans when not in Connect tool.
+              // On ELK-laid-out Flowchart/State/ER & fallback, a left-drag that starts off every node also pans when not in Connect tool.
               const isSequenceCanvas =
                 el.querySelector('svg.ia-svg[data-canvas-kind="sequence"]') !== null;
               const inArrowTool = el.querySelector("svg.ia-svg.tool-arrow") !== null;
@@ -941,6 +989,19 @@ const SelectionSchema = Schema.Union([
 
 const ActiveDragSchema = Schema.Union([
   Schema.Struct({ _tag: Schema.Literal("None") }),
+  Schema.Struct({
+    _tag: Schema.Literal("CuratedNode"),
+    nodeId: Schema.String,
+    x: Schema.Number,
+    y: Schema.Number,
+    canvasX: Schema.Number,
+    canvasY: Schema.Number,
+    alignXId: Schema.optional(Schema.String),
+    alignYId: Schema.optional(Schema.String),
+    regroup: Schema.Boolean,
+    dropClusterId: Schema.optional(Schema.String),
+    settling: Schema.Boolean,
+  }),
   Schema.Struct({
     _tag: Schema.Literal("CuratedEndpoint"),
     edgeIndex: Schema.Number,
@@ -1163,7 +1224,16 @@ const Message = UiSchema.TaggedEnum({
     svgX: Schema.Number,
     svgY: Schema.Number,
   },
+  DragCuratedNodeMoved: {
+    nodeId: Schema.String,
+    svgX: Schema.Number,
+    svgY: Schema.Number,
+    startX: Schema.Number,
+    startY: Schema.Number,
+  },
   DragEnded: {},
+  RelayoutDiagram: {},
+  UnpinSelected: {},
   TriggerExport: { kind: ExportKindSchema },
   CompletedExport: { toast: Schema.String },
   ClearToast: {},
@@ -1422,6 +1492,146 @@ const reconnectCuratedEdge = (
 /** How far outside a node the pointer may be and still drop on it, in diagram units. */
 const CURATED_DROP_MARGIN = 14;
 
+interface CuratedBox {
+  readonly id: string;
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+/** The nodes or entities of the curated diagram on screen, as they are drawn. */
+const curatedBoxes = (rendered: RenderedDiagram | undefined): ReadonlyArray<CuratedBox> =>
+  rendered?.kind === "flowchart"
+    ? rendered.layout.nodes.map((n) => ({ id: n.node.id, x: n.x, y: n.y, width: n.width, height: n.height }))
+    : rendered?.kind === "er"
+      ? rendered.layout.entities.map((e) => ({ id: e.entity.id, x: e.x, y: e.y, width: e.width, height: e.height }))
+      : [];
+
+/** What can be dragged to a new place: see `pinnableFlowNodes`. An entity whose name has a space cannot be written in a pin. */
+const curatedMovableIds = (rendered: RenderedDiagram | undefined): ReadonlySet<string> =>
+  rendered?.kind === "flowchart"
+    ? pinnableFlowNodes(rendered.model)
+    : rendered?.kind === "er"
+      ? new Set(rendered.model.entities.map((e) => e.id).filter((id) => /^\S+$/.test(id)))
+      : new Set();
+
+/** The notes that go wherever a state goes. */
+const notesOf = (rendered: RenderedDiagram | undefined, nodeId: string): ReadonlySet<string> =>
+  new Set(
+    rendered?.kind === "flowchart"
+      ? rendered.model.edges.filter((e) => e.note !== undefined && e.from === nodeId).map((e) => e.to)
+      : [],
+  );
+
+const round2 = (value: number): number => Math.round(value * 100) / 100;
+
+/** A node being dragged lines up with another when their centres come this close, in screen pixels. */
+const ALIGN_REACH_PX = 6;
+/** The room a dropped node keeps from the ones around it when it lands on top of one. */
+const DROP_GAP = 8;
+
+type CuratedNodeDrag = Extract<ActiveCanvasDrag, { readonly _tag: "CuratedNode" }>;
+
+/** The Flowchart as it is drawn while one of its nodes is dragged: the same canvas, with that node under the pointer. */
+const previewFlowDrag = (rendered: RenderedFlowchartResult, drag: CuratedNodeDrag): FlowchartLayout => {
+  if (!rendered.model.nodes.some((n) => n.id === drag.nodeId)) return rendered.layout;
+  // Over another group, or out of its own, the node is drawn as a member of none until it is dropped.
+  const model = drag.regroup
+    ? {
+        ...rendered.model,
+        nodes: rendered.model.nodes.map((n) => (n.id === drag.nodeId ? { ...n, cluster: undefined } : n)),
+      }
+    : rendered.model;
+  return pinFlowchartLayout(
+    model,
+    rendered.pinned.base,
+    { ...rendered.pinned.pins, [drag.nodeId]: { x: drag.x, y: drag.y } },
+    { hold: { offset: rendered.pinned.offset, layout: rendered.layout }, floating: drag.nodeId },
+  ).layout;
+};
+
+const previewErDrag = (rendered: RenderedErResult, drag: CuratedNodeDrag): ErLayout => {
+  if (!rendered.model.entities.some((e) => e.id === drag.nodeId)) return rendered.layout;
+  return pinErLayout(
+    rendered.model,
+    rendered.pinned.base,
+    { ...rendered.pinned.pins, [drag.nodeId]: { x: drag.x, y: drag.y } },
+    { hold: { offset: rendered.pinned.offset, layout: rendered.layout }, floating: drag.nodeId },
+  ).layout;
+};
+
+/**
+ * The group a Flowchart node would be in if it were dropped with its centre at this point: the
+ * innermost subgraph there. `regroup` is false when that is the group it is in already, or when
+ * the source names the node on a line that cannot be moved.
+ */
+const flowDropGroup = (
+  source: string,
+  rendered: RenderedDiagram,
+  nodeId: string,
+  x: number,
+  y: number,
+): { readonly regroup: boolean; readonly clusterId: string | undefined } => {
+  if (rendered.kind !== "flowchart" || rendered.model.kind !== "flowchart") {
+    return { regroup: false, clusterId: undefined };
+  }
+  const node = rendered.model.nodes.find((n) => n.id === nodeId);
+  const over = rendered.layout.clusters
+    .filter((c) => x >= c.x && x <= c.x + c.width && y >= c.y && y <= c.y + c.height)
+    .sort((a, b) => b.cluster.depth - a.cluster.depth)[0];
+  const clusterId = over?.cluster.id;
+  if (node === undefined || clusterId === node.cluster) return { regroup: false, clusterId };
+  const movable = moveCuratedFlowNodeToCluster(source, rendered.model, nodeId, clusterId) !== undefined;
+  return { regroup: movable, clusterId: movable ? clusterId : undefined };
+};
+
+/**
+ * The groups a dropped node must not lie across: every one it is not inside. A node is either in a
+ * group or clear of it, so one dropped half over a border lands just outside. `joins` names the
+ * group it moves into with this drop, when it changes group.
+ */
+const groupsToStayOutOf = (
+  rendered: RenderedDiagram,
+  nodeId: string,
+  joins: { readonly clusterId: string | undefined } | undefined,
+): ReadonlyArray<CuratedBox> => {
+  if (rendered.kind !== "flowchart") return [];
+  const home = joins !== undefined ? joins.clusterId : rendered.model.nodes.find((n) => n.id === nodeId)?.cluster;
+  const around = new Set<string>();
+  for (let id = home; id !== undefined && !around.has(id); ) {
+    around.add(id);
+    id = rendered.model.clusters.find((c) => c.id === id)?.parent;
+  }
+  return rendered.layout.clusters
+    .filter((c) => !around.has(c.cluster.id))
+    .map((c) => ({ id: c.cluster.id, x: c.x, y: c.y, width: c.width, height: c.height }));
+};
+
+/** Where a node added after a pinned one goes: beside it the way the chart flows, in the frame pins are written in. */
+const pinBeside = (
+  rendered: RenderedFlowchartResult,
+  afterId: string | undefined,
+): { readonly x: number; readonly y: number } | undefined => {
+  const after = afterId === undefined ? undefined : rendered.layout.nodes.find((n) => n.node.id === afterId);
+  if (after === undefined || rendered.pinned.pins[after.node.id] === undefined) return undefined;
+  // The new node has not been measured yet: this is the size of a short name.
+  const size = { width: 112, height: 40 };
+  const [ux, uy] =
+    rendered.model.direction === "LR" ? [1, 0] : rendered.model.direction === "RL" ? [-1, 0] : rendered.model.direction === "BT" ? [0, -1] : [0, 1];
+  const cx = after.cx + ux * (after.width / 2 + 56 + size.width / 2);
+  const cy = after.cy + uy * (after.height / 2 + 56 + size.height / 2);
+  const spot = clearSpot(
+    { x: cx - size.width / 2, y: cy - size.height / 2, ...size },
+    curatedBoxes(rendered),
+    16,
+  );
+  return {
+    x: round2(spot.x + size.width / 2 - rendered.pinned.offset.x),
+    y: round2(spot.y + size.height / 2 - rendered.pinned.offset.y),
+  };
+};
+
 /** The node or entity under the pointer that the dragged end could legally move to, if any. */
 const findCuratedDropTarget = (
   source: string,
@@ -1430,12 +1640,7 @@ const findCuratedDropTarget = (
   svgX: number,
   svgY: number,
 ): string | undefined => {
-  const boxes: ReadonlyArray<{ readonly id: string; readonly x: number; readonly y: number; readonly width: number; readonly height: number }> =
-    latestRenderedDiagram?.kind === "flowchart"
-      ? latestRenderedDiagram.layout.nodes.map((n) => ({ id: n.node.id, x: n.x, y: n.y, width: n.width, height: n.height }))
-      : latestRenderedDiagram?.kind === "er"
-        ? latestRenderedDiagram.layout.entities.map((e) => ({ id: e.entity.id, x: e.x, y: e.y, width: e.width, height: e.height }))
-        : [];
+  const boxes = curatedBoxes(latestRenderedDiagram);
   let best: string | undefined = undefined;
   let bestDist = Number.POSITIVE_INFINITY;
   for (const box of boxes) {
@@ -1850,7 +2055,31 @@ export const ArcDiagramApp = Html.component({
               sidebarOpen: $.model.sidebarOpen,
             })
           : $.model.zoom;
+      // A node that was just dropped stays where it is on screen, however the canvas around it was resized.
+      const dropped =
+        $.model.activeDrag._tag === "CuratedNode" && $.model.activeDrag.settling
+          ? $.model.activeDrag
+          : undefined;
+      const droppedBox =
+        dropped !== undefined && payload.ok
+          ? curatedBoxes(latestRenderedDiagram).find((b) => b.id === dropped.nodeId)
+          : undefined;
+      const keptStill =
+        dropped !== undefined && droppedBox !== undefined
+          ? {
+              panX:
+                $.model.panX +
+                $.model.zoom *
+                  (dropped.canvasX - $.model.renderedWidth / 2 - (droppedBox.x + droppedBox.width / 2 - payload.width / 2)),
+              panY:
+                $.model.panY +
+                $.model.zoom *
+                  (dropped.canvasY - $.model.renderedHeight / 2 - (droppedBox.y + droppedBox.height / 2 - payload.height / 2)),
+            }
+          : {};
       return $.evolve({
+        ...keptStill,
+        ...(dropped !== undefined ? { activeDrag: { _tag: "None" as const } } : {}),
         renderRev: $.model.renderRev + 1,
         renderedKind: payload.renderedKind,
         renderedEngine: payload.engine,
@@ -2135,8 +2364,17 @@ export const ArcDiagramApp = Html.component({
 
     PlaceFlowNode: ($) => {
       if (latestRenderedDiagram?.kind !== "flowchart") return $.model;
-      const res = addCuratedFlowNode($.model.source, latestRenderedDiagram.model);
-      if (res.source === $.model.source) return $.model;
+      const added = addCuratedFlowNode($.model.source, latestRenderedDiagram.model);
+      if (added.source === $.model.source) return $.model;
+      // After a node the user placed by hand, the new one is placed too, right beside it.
+      const beside = pinBeside(latestRenderedDiagram, added.afterId);
+      const pinnedSource =
+        beside === undefined ? added.source : setCuratedPin(added.source, added.nodeId, beside.x, beside.y);
+      const res = {
+        ...added,
+        source: pinnedSource,
+        line: added.line + (pinnedSource.split(/\r?\n/).length - added.source.split(/\r?\n/).length),
+      };
       const selection: CanvasSelection = { _tag: "FlowNode", nodeId: res.nodeId };
       const nextModel: Model = {
         ...$.model,
@@ -2928,9 +3166,131 @@ export const ArcDiagramApp = Html.component({
         },
       }),
 
+    DragCuratedNodeMoved: ($, { nodeId, svgX, svgY, startX, startY }) => {
+      const rendered = latestRenderedDiagram;
+      if (rendered?.kind !== "flowchart" && rendered?.kind !== "er") return $.model;
+      const boxes = curatedBoxes(rendered);
+      const box = boxes.find((b) => b.id === nodeId);
+      if (box === undefined || !curatedMovableIds(rendered).has(nodeId)) return $.model;
+      const notes = notesOf(rendered, nodeId);
+      const others = boxes.filter((b) => b.id !== nodeId && !notes.has(b.id));
+
+      // The node goes as far as the pointer has, and lines up with a node whose centre it comes close to.
+      const reach = Math.min(16, Math.max(4, ALIGN_REACH_PX / $.model.zoom));
+      const wantedX = box.x + box.width / 2 + (svgX - startX);
+      const wantedY = box.y + box.height / 2 + (svgY - startY);
+      const nearest = (wanted: number, centre: (b: CuratedBox) => number): CuratedBox | undefined => {
+        const best = [...others].sort((a, b) => Math.abs(centre(a) - wanted) - Math.abs(centre(b) - wanted))[0];
+        return best !== undefined && Math.abs(centre(best) - wanted) <= reach ? best : undefined;
+      };
+      const alignX = nearest(wantedX, (b) => b.x + b.width / 2);
+      const alignY = nearest(wantedY, (b) => b.y + b.height / 2);
+      const canvasX = alignX !== undefined ? alignX.x + alignX.width / 2 : Math.round(wantedX);
+      const canvasY = alignY !== undefined ? alignY.y + alignY.height / 2 : Math.round(wantedY);
+      const group = flowDropGroup($.model.source, rendered, nodeId, canvasX, canvasY);
+
+      return $.evolve({
+        activeDrag: {
+          _tag: "CuratedNode",
+          nodeId,
+          x: round2(canvasX - rendered.pinned.offset.x),
+          y: round2(canvasY - rendered.pinned.offset.y),
+          canvasX,
+          canvasY,
+          alignXId: alignX?.id,
+          alignYId: alignY?.id,
+          regroup: group.regroup,
+          dropClusterId: group.clusterId,
+          settling: false,
+        },
+      });
+    },
+
+    RelayoutDiagram: ($) => {
+      const nextSource = clearCuratedPins($.model.source);
+      if (nextSource === $.model.source) return $.model;
+      // Everything goes back to where the automatic layout puts it, so the view is fitted to it again.
+      const nextModel: Model = {
+        ...$.model,
+        ...pushSourceChange($.model, nextSource),
+        activeDrag: { _tag: "None" },
+        syncedLine: undefined,
+        needsFit: true,
+        panX: 0,
+        panY: 0,
+      };
+      return $.set(nextModel).run(issueRender(nextModel, nextSource));
+    },
+
+    UnpinSelected: ($) => {
+      const sel = $.model.selection;
+      const id = sel._tag === "FlowNode" ? sel.nodeId : sel._tag === "ErEntity" ? sel.entityId : undefined;
+      if (id === undefined) return $.model;
+      const nextSource = clearCuratedPin($.model.source, id);
+      if (nextSource === $.model.source) return $.model;
+      const nextModel: Model = {
+        ...$.model,
+        ...pushSourceChange($.model, nextSource),
+        syncedLine: getSyncedLineForSelection(nextSource, sel),
+      };
+      return $.set(nextModel).run(issueRender(nextModel, nextSource));
+    },
+
     DragEnded: ($) => {
       const drag = $.model.activeDrag;
       if (drag._tag === "None") return $.model;
+
+      if (drag._tag === "CuratedNode") {
+        if (drag.settling) return $.model;
+        const rendered = latestRenderedDiagram;
+        const boxes = curatedBoxes(rendered);
+        const box = boxes.find((b) => b.id === drag.nodeId);
+        if ((rendered?.kind !== "flowchart" && rendered?.kind !== "er") || box === undefined) {
+          return $.evolve({ activeDrag: { _tag: "None" } });
+        }
+        // Dropped on top of another node, it lands in the nearest clear spot beside it.
+        const notes = notesOf(rendered, drag.nodeId);
+        const offset = rendered.pinned.offset;
+        const at = { ...box, x: drag.x + offset.x - box.width / 2, y: drag.y + offset.y - box.height / 2 };
+        const inTheWay = [
+          ...boxes.filter((b) => b.id !== drag.nodeId && !notes.has(b.id)),
+          ...groupsToStayOutOf(rendered, drag.nodeId, drag.regroup ? { clusterId: drag.dropClusterId } : undefined),
+        ];
+        const spot = clearSpot(at, inTheWay, DROP_GAP);
+        const pin = { x: round2(drag.x + spot.x - at.x), y: round2(drag.y + spot.y - at.y) };
+
+        const regrouped =
+          drag.regroup && rendered.kind === "flowchart"
+            ? moveCuratedFlowNodeToCluster($.model.source, rendered.model, drag.nodeId, drag.dropClusterId)
+            : undefined;
+        const nextSource = setCuratedPin(regrouped?.source ?? $.model.source, drag.nodeId, pin.x, pin.y);
+        if (nextSource === $.model.source) {
+          return $.evolve({ activeDrag: { _tag: "None" } });
+        }
+        const selection: CanvasSelection =
+          rendered.kind === "flowchart"
+            ? { _tag: "FlowNode", nodeId: drag.nodeId }
+            : { _tag: "ErEntity", entityId: drag.nodeId };
+        const nextModel: Model = {
+          ...$.model,
+          ...pushSourceChange($.model, nextSource),
+          // The node is drawn where it was dropped until the diagram comes back from the new source.
+          activeDrag: {
+            ...drag,
+            x: pin.x,
+            y: pin.y,
+            canvasX: pin.x + offset.x,
+            canvasY: pin.y + offset.y,
+            alignXId: undefined,
+            alignYId: undefined,
+            settling: true,
+          },
+          selection,
+          syncedLine: getSyncedLineForSelection(nextSource, selection),
+          labelDraft: getDraftForSelection(nextSource, selection),
+        };
+        return $.set(nextModel).run(issueRender(nextModel, nextSource));
+      }
 
       if (drag._tag === "CuratedEndpoint") {
         const nextSource =
@@ -3216,11 +3576,12 @@ export const ArcDiagramApp = Html.component({
           },
         );
       }
+      const nodeDrag = model.activeDrag._tag === "CuratedNode" ? (model.activeDrag as CuratedNodeDrag) : undefined;
       if (rendered.kind === "flowchart") {
         return renderInteractiveFlowchartCanvas(
           h,
           rendered.model,
-          rendered.layout,
+          nodeDrag !== undefined ? previewFlowDrag(rendered, nodeDrag) : rendered.layout,
           activeTheme,
           {
             dots: model.dots,
@@ -3229,6 +3590,8 @@ export const ArcDiagramApp = Html.component({
             connectFromNodeId: model.arrowFromActorId,
             hoveredNodeId: model.hoveredActorId,
             activeDrag: model.activeDrag as ActiveCanvasDrag,
+            movableIds: curatedMovableIds(rendered),
+            pinnedIds: new Set(Object.keys(rendered.pinned.pins)),
           },
           {
             onSelectNode: (nodeId) => Message.SelectFlowNode({ nodeId }),
@@ -3244,7 +3607,7 @@ export const ArcDiagramApp = Html.component({
         return renderInteractiveErCanvas(
           h,
           rendered.model,
-          rendered.layout,
+          nodeDrag !== undefined ? previewErDrag(rendered, nodeDrag) : rendered.layout,
           activeTheme,
           {
             dots: model.dots,
@@ -3252,6 +3615,8 @@ export const ArcDiagramApp = Html.component({
             selection: model.selection,
             connectFromEntityId: model.tool === "arrow" ? model.arrowFromActorId : undefined,
             activeDrag: model.activeDrag as ActiveCanvasDrag,
+            movableIds: curatedMovableIds(rendered),
+            pinnedIds: new Set(Object.keys(rendered.pinned.pins)),
           },
           {
             onSelectEntity: (entityId) => Message.SelectErEntity({ entityId }),
@@ -3319,6 +3684,27 @@ export const ArcDiagramApp = Html.component({
         .attr("aria-label", label)
         .on("click", Message.DeleteSelected())
         .children(Icons.TrashIcon(h));
+
+    /** Shown for a node or entity the user has placed by hand: one press hands it back to the automatic layout. */
+    const renderUnpinButton = () =>
+      h.button
+        .class("icon-btn is-active")
+        .attr("title", "Pinned here. Unpin to place it automatically")
+        .attr("aria-label", "Unpin")
+        .attr("aria-pressed", "true")
+        .on("click", Message.UnpinSelected())
+        .children(Icons.PinIcon(h));
+
+    /** Only there when something is pinned: clears every pin, so the whole diagram is laid out automatically again. */
+    const renderRelayoutButton = (withLabel: boolean) =>
+      model.renderedKind !== "fallback" && model.renderedKind !== "sequence" && hasCuratedPins(model.source)
+        ? h.button
+            .class("icon-btn")
+            .attr("title", "Re-layout: clear every pinned position")
+            .attr("aria-label", "Re-layout")
+            .on("click", Message.RelayoutDiagram())
+            .children(Icons.AutoLayoutIcon(h), withLabel ? "Re-layout" : undefined)
+        : undefined;
 
     const renderSelectionInspector = () => {
       const sel = model.selection;
@@ -3629,6 +4015,7 @@ export const ArcDiagramApp = Html.component({
                   h.option.attr("value", "new").children("New group…"),
                 )
             : undefined,
+          latestRenderedDiagram.pinned.pins[node.id] !== undefined ? renderUnpinButton() : undefined,
           renderDeleteButton(
             node.shape === "note"
               ? "Delete note"
@@ -3736,6 +4123,7 @@ export const ArcDiagramApp = Html.component({
             .attr("title", "Add a field")
             .on("click", Message.AddErField())
             .children(Icons.PlusIcon(h), "Field"),
+          latestRenderedDiagram.pinned.pins[entity.id] !== undefined ? renderUnpinButton() : undefined,
           renderDeleteButton("Delete entity"),
         );
       }
@@ -4168,6 +4556,7 @@ export const ArcDiagramApp = Html.component({
                         if (ev._tag === "NotePlace") return Message.PlaceNoteAtY(ev);
                         if (ev.kind === "endpoint") return Message.DragEndpointMoved(ev);
                         if (ev.kind === "curated-endpoint") return Message.DragCuratedEndpointMoved(ev);
+                        if (ev.kind === "curated-node") return Message.DragCuratedNodeMoved(ev);
                         if (ev.kind === "box-resize") return Message.DragBoxResizeMoved(ev);
                         if (ev.kind === "actor") return Message.DragActorMoved(ev);
                         if (ev.kind === "note") return Message.DragNoteMoved(ev);
@@ -4191,6 +4580,7 @@ export const ArcDiagramApp = Html.component({
                       ),
 
                     h.div.class("floating-pill mobile-canvas-zoom").children(
+                      renderRelayoutButton(false),
                       h.button
                         .class("icon-btn")
                         .attr("aria-label", "Zoom out")
@@ -4348,6 +4738,7 @@ export const ArcDiagramApp = Html.component({
               if (ev._tag === "NotePlace") return Message.PlaceNoteAtY(ev);
               if (ev.kind === "endpoint") return Message.DragEndpointMoved(ev);
                         if (ev.kind === "curated-endpoint") return Message.DragCuratedEndpointMoved(ev);
+                        if (ev.kind === "curated-node") return Message.DragCuratedNodeMoved(ev);
               if (ev.kind === "box-resize") return Message.DragBoxResizeMoved(ev);
               if (ev.kind === "actor") return Message.DragActorMoved(ev);
               if (ev.kind === "note") return Message.DragNoteMoved(ev);
@@ -4565,6 +4956,10 @@ export const ArcDiagramApp = Html.component({
           ),
 
           h.div.class("floating-pill zoom-pill").children(
+            renderRelayoutButton(true),
+            hasCuratedPins(model.source) && (model.renderedKind === "flowchart" || model.renderedKind === "er")
+              ? h.span.class("pill-sep")
+              : undefined,
             h.button
               .class("icon-btn")
               .attr("title", "Zoom out")

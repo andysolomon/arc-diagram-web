@@ -603,7 +603,13 @@ const findNextId = (existing: ReadonlySet<string>, prefix: string): string => {
 export const addCuratedFlowNode = (
   source: string,
   model: FlowchartModel,
-): { readonly source: string; readonly nodeId: string; readonly line: number } => {
+): {
+  readonly source: string;
+  readonly nodeId: string;
+  readonly line: number;
+  /** The node the new one is joined to, when there was one. */
+  readonly afterId: string | undefined;
+} => {
   const existing = new Set([
     ...model.nodes.map((n) => n.id),
     ...model.clusters.map((c) => c.id),
@@ -619,7 +625,7 @@ export const addCuratedFlowNode = (
     const last = [...model.nodes].reverse().find((n) => n.shape !== "note");
     const lineText = last !== undefined ? `  ${last.id} --> ${id}[New Step]` : `  ${id}[New Step]`;
     lines.splice(insertAt, 0, lineText);
-    return { source: lines.join("\n"), nodeId: id, line: insertAt + 1 };
+    return { source: lines.join("\n"), nodeId: id, line: insertAt + 1, afterId: last?.id };
   }
 
   const id = findNextId(existing, "State");
@@ -628,7 +634,7 @@ export const addCuratedFlowNode = (
     .find((n) => n.shape === "round" && n.cluster === undefined);
   const lineText = lastState !== undefined ? `  ${lastState.id} --> ${id} : next` : `  [*] --> ${id}`;
   lines.splice(insertAt, 0, lineText);
-  return { source: lines.join("\n"), nodeId: id, line: insertAt + 1 };
+  return { source: lines.join("\n"), nodeId: id, line: insertAt + 1, afterId: lastState?.id };
 };
 
 export const insertCuratedFlowEdge = (
