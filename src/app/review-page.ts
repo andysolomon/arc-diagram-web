@@ -15,7 +15,7 @@ import { keptPart, showParts } from "../story/show.ts";
 import { SyncBrowserChrome } from "./browser-chrome.ts";
 import { markBadge, plural, segmented } from "./kit.ts";
 import { request } from "./remote.ts";
-import { LOAD_FAILED } from "./recovery.ts";
+import { LOAD_FAILED, reloadWithFreshFiles, startOver } from "./recovery.ts";
 import { DiagramStage, ElementKeySchema, PLAIN_STAGE } from "./stage.ts";
 import { themeCssVars } from "./ui-theme.ts";
 import { PartSchema } from "./views.ts";
@@ -43,6 +43,8 @@ const OpenedSchema = Schema.Struct({
 const Message = UiSchema.TaggedEnum({
   Loaded: { review: ReviewBodySchema, decided: Schema.Boolean },
   Failed: { why: Schema.String },
+  FilesMissing: {},
+  ClickedReload: {},
   Opened: { opened: OpenedSchema },
   SystemChanged: { dark: Schema.Boolean },
   ChoseTab: { tab: Tab },
@@ -103,8 +105,12 @@ const OpenReview = Command.make(
           things: [...things, ...thingsIn(before).filter((t) => !things.some((x) => x.key === t.key))],
         },
       });
-    }).pipe(Effect.catch((e) => Effect.succeed(Message.Failed({ why: isLoadFailure(e) ? LOAD_FAILED : `The proposed diagram can’t be drawn. ${e.message}` })))),
+    }).pipe(Effect.catch((e) => Effect.succeed(isLoadFailure(e) ? Message.FilesMissing() : Message.Failed({ why: `The proposed diagram can’t be drawn. ${e.message}` })))),
 );
+
+const StartOver = Command.make("StartOver", {}, () => Effect.promise(startOver).pipe(Effect.as(Message.Failed({ why: LOAD_FAILED }))));
+
+const Reload = Command.make("Reload", {}, () => Effect.promise(reloadWithFreshFiles).pipe(Effect.as(Message.Ignored())));
 
 /** Draws the mix that was chosen, for versions that can't share one drawing. */
 const DrawResult = Command.make(
@@ -186,6 +192,9 @@ export const ReviewPage = Html.component({
     Loaded: ($, { review, decided }) =>
       $.evolve({ review, sent: decided ? "" : undefined }).run(OpenReview.make({ review, mode: $.model.mode })),
     Failed: ($, { why }) => $.evolve({ failure: why }),
+    // A review that is open may have comments on it, so that one is never reloaded or taken away.
+    FilesMissing: ($) => ($.model.opened === undefined ? $.run(StartOver.make()) : $.evolve({ problem: "Part of the app didn’t load. Your comments are still here." })),
+    ClickedReload: ($) => $.run(Reload.make()),
     Opened: ($, { opened }) =>
       $.model.opened !== undefined
         ? $.evolve({ opened })
@@ -255,7 +264,11 @@ export const ReviewPage = Html.component({
     const page = h.div.class("review-page").style(vars).onMount(SyncBrowserChrome({ color: vars["--ui-canvas"]! }));
     if (failure !== undefined) {
       return page.children(
-        h.main.class("story-problem").children(h.h1.children("Nothing to review"), h.p.attr("role", "alert").children(failure)),
+        h.main.class("story-problem").children(
+          h.h1.children(failure === LOAD_FAILED ? "This review didn’t load" : "Nothing to review"),
+          h.p.attr("role", "alert").children(failure),
+          failure === LOAD_FAILED ? h.button.class("btn is-main").attr("type", "button").on("click", Message.ClickedReload()).children("Reload") : undefined,
+        ),
       );
     }
     if (review === undefined || opened === undefined) return page.children(h.main.class("story-problem").attr("aria-busy", "true"));

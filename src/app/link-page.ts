@@ -13,7 +13,7 @@ import { SyncBrowserChrome } from "./browser-chrome.ts";
 import { CopyText, textDrawing } from "./kit.ts";
 import { encodeStateToHash } from "./persistence.ts";
 import { readmeSnippet, request } from "./remote.ts";
-import { LOAD_FAILED, startOver } from "./recovery.ts";
+import { LOAD_FAILED, reloadWithFreshFiles, startOver } from "./recovery.ts";
 import { DiagramStage, noPicks, PLAIN_STAGE } from "./stage.ts";
 import { themeCssVars } from "./ui-theme.ts";
 import { StepSchema } from "./views.ts";
@@ -31,6 +31,7 @@ const Drawn = Schema.Struct({
 const Message = UiSchema.TaggedEnum({
   Loaded: { link: LinkBodySchema },
   Failed: { why: Schema.String },
+  ClickedReload: {},
   Drew: { drawn: Drawn },
   Reached: { step: Schema.Number },
   Asked: { step: Schema.Number },
@@ -81,6 +82,8 @@ const DrawLink = Command.make(
       ),
     ),
 );
+
+const Reload = Command.make("Reload", {}, () => Effect.promise(reloadWithFreshFiles).pipe(Effect.as(Component.noop)));
 
 const isNarrow = (): boolean => window.innerWidth <= 860;
 /** How far down the window a step has to be to count as the one being read. On a phone the drawing covers the top. */
@@ -157,6 +160,7 @@ export const LinkPage = Html.component({
       return $.evolve({ link, mode, chosen: link.mode !== "auto" }).run(DrawLink.make({ source: link.source, theme: link.theme, mode }));
     },
     Failed: ($, { why }) => $.evolve({ failure: why }),
+    ClickedReload: ($) => $.run(Reload.make()),
     Drew: ($, { drawn }) => $.evolve({ drawn }),
     Reached: ($, { step }) => (step === $.model.step ? $.model : $.evolve({ step })),
     Asked: ($, { step }) => $.run(ScrollToStep.make({ step })),
@@ -196,9 +200,11 @@ export const LinkPage = Html.component({
     if (failure !== undefined) {
       return page.children(
         h.main.class("story-problem").children(
-          h.h1.children("Nothing to show"),
+          h.h1.children(failure === LOAD_FAILED ? "This diagram didn’t load" : "Nothing to show"),
           h.p.attr("role", "alert").children(failure),
-          h.a.class("btn is-main").attr("href", "/").children("Draw a diagram"),
+          failure === LOAD_FAILED
+            ? h.button.class("btn is-main").attr("type", "button").on("click", Message.ClickedReload()).children("Reload")
+            : h.a.class("btn is-main").attr("href", "/").children("Draw a diagram"),
         ),
       );
     }

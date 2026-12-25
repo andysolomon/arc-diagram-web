@@ -279,3 +279,44 @@ test("a file dropped on the page opens", async ({ page }) => {
   await drop("photo.svg", "<svg></svg>");
   await expect(page.locator(".toast-pill")).toHaveText("There’s no Mermaid source in photo.svg");
 });
+
+/** Fails the files a page asks for once it knows what to draw, for as many of its loads as given. */
+const failDrawingFiles = async (page: Page, forLoads: number) => {
+  const state = { loads: 0, knows: false, broken: true };
+  page.on("request", (request) => {
+    if (request.isNavigationRequest()) Object.assign(state, { loads: state.loads + 1, knows: false });
+    if (/\/api\/(links|reviews)\//.test(request.url())) state.knows = true;
+  });
+  await page.route(/\/assets\/.*\.js$/, (route) =>
+    state.broken && state.knows && state.loads <= forLoads
+      ? route.fulfill({ status: 200, contentType: "text/html", body: "<!DOCTYPE html>" })
+      : route.continue(),
+  );
+  return state;
+};
+
+for (const kind of ["review", "shared diagram"] as const) {
+  const make = async (request: APIRequestContext): Promise<string> => {
+    if (kind === "review") return (await askForReview(request, TODAY, PROPOSED)).url;
+    const made = await request.post("/api/links", { data: { title: "T", description: "", source: TODAY, theme: "arc", mode: "dark" } });
+    return ((await made.json()) as { url: string }).url;
+  };
+
+  test(`a ${kind} starts over when the files that draw it are not there yet`, async ({ page, request }) => {
+    const files = await failDrawingFiles(page, 2);
+    await page.goto(await make(request));
+    await expect(page.locator(".stage-svg")).toBeVisible({ timeout: 25_000 });
+    expect(files.loads).toBe(3);
+  });
+
+  test(`a ${kind} whose files never come says so, and Reload works`, async ({ page, request }) => {
+    const files = await failDrawingFiles(page, Infinity);
+    await page.goto(await make(request));
+    await expect(page.getByRole("heading", { name: /^This (review|diagram) didn’t load$/ })).toBeVisible({ timeout: 25_000 });
+    await expect(page.getByRole("alert")).toContainText("Part of the app didn't load");
+    expect(files.loads).toBe(3);
+    files.broken = false;
+    await page.getByRole("button", { name: "Reload" }).click();
+    await expect(page.locator(".stage-svg")).toBeVisible();
+  });
+}
