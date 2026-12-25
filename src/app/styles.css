@@ -733,6 +733,12 @@ body,
   border-color: var(--ui-accent2);
 }
 
+/* A field row is edited as its source text (`uuid id PK "comment"`), which needs room and reads best in mono. */
+.inline-label-input.is-code {
+  width: 280px;
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+}
+
 .role-select {
   height: 28px;
   padding: 0 6px;
@@ -1401,6 +1407,10 @@ body,
     width: 144px;
     font-size: 16px;
     height: 36px;
+  }
+
+  .inline-label-input.is-code {
+    width: 220px;
   }
 
   .role-select {

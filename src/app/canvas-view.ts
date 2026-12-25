@@ -25,7 +25,9 @@ export type CanvasSelection =
   | { readonly _tag: "Fragment"; readonly fragmentIndex: number }
   | { readonly _tag: "FlowNode"; readonly nodeId: string }
   | { readonly _tag: "FlowEdge"; readonly edgeIndex: number }
+  | { readonly _tag: "FlowCluster"; readonly clusterId: string }
   | { readonly _tag: "ErEntity"; readonly entityId: string }
+  | { readonly _tag: "ErField"; readonly entityId: string; readonly fieldIndex: number }
   | { readonly _tag: "ErRelationship"; readonly relationshipIndex: number };
 
 export interface ArrowDraftState {

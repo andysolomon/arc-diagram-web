@@ -204,8 +204,47 @@ interface ParsedSimpleFlowEdge {
   readonly toId: string;
 }
 
+/**
+ * True when a token is one node: an id, optionally followed by one bracketed label and a `:::class`.
+ * A chain (`B --> C`) or a node list (`B & C`) is not, and lines made of those are left alone.
+ */
+const isSingleNodeToken = (token: string): boolean => {
+  const t = token.trim();
+  const id = /^[A-Za-z0-9_.-]+/.exec(t)?.[0];
+  if (id === undefined) return false;
+  let rest = t.slice(id.length);
+  if (rest.startsWith("@")) rest = rest.slice(1);
+  if (rest.length > 0 && "[({>".includes(rest[0]!)) {
+    let depth = rest[0] === ">" ? 1 : 0;
+    let quoted = false;
+    let i = rest[0] === ">" ? 1 : 0;
+    let closed = false;
+    for (; i < rest.length; i++) {
+      const ch = rest[i]!;
+      if (ch === '"') {
+        quoted = !quoted;
+      } else if (!quoted) {
+        if ("[({".includes(ch)) depth += 1;
+        else if ("])}".includes(ch)) {
+          depth -= 1;
+          if (depth === 0) {
+            closed = true;
+            i += 1;
+            break;
+          }
+        }
+      }
+    }
+    if (!closed) return false;
+    rest = rest.slice(i);
+  }
+  const tail = rest.trim();
+  return tail === "" || /^:::[\w-]+$/.test(tail);
+};
+
 const extractFlowTokenId = (token: string): string | undefined => {
   const trimmed = token.trim();
+  if (!isSingleNodeToken(trimmed)) return undefined;
   const m = /^([A-Za-z0-9_.-]+)/.exec(trimmed);
   return m?.[1];
 };
@@ -573,26 +612,6 @@ export const insertCuratedFlowEdge = (
   return { source: lines.join("\n"), line: insertAt + 1 };
 };
 
-const replaceFlowNodeBracketLabel = (line: string, nodeId: string, newLabel: string): string | undefined => {
-  const escaped = escapeRegex(nodeId);
-  const patterns: ReadonlyArray<readonly [RegExp, (open: string, close: string) => string]> = [
-    [new RegExp(`((?:^|[^A-Za-z0-9_.-])${escaped})(\\(\\[)[^\\]]*(\\]\\))`), (o, c) => `${o}${newLabel}${c}`],
-    [new RegExp(`((?:^|[^A-Za-z0-9_.-])${escaped})(\\[\\()[^)]*(\\)\\])`), (o, c) => `${o}${newLabel}${c}`],
-    [new RegExp(`((?:^|[^A-Za-z0-9_.-])${escaped})(\\(\\()[^)]*(\\)\\))`), (o, c) => `${o}${newLabel}${c}`],
-    [new RegExp(`((?:^|[^A-Za-z0-9_.-])${escaped})(\\[\\[)[^\\]]*(\\]\\])`), (o, c) => `${o}${newLabel}${c}`],
-    [new RegExp(`((?:^|[^A-Za-z0-9_.-])${escaped})(\\{\\{)[^}]*(\\}\\})`), (o, c) => `${o}${newLabel}${c}`],
-    [new RegExp(`((?:^|[^A-Za-z0-9_.-])${escaped})(\\[)[^\\]]*(\\])`), (o, c) => `${o}${newLabel}${c}`],
-    [new RegExp(`((?:^|[^A-Za-z0-9_.-])${escaped})(\\()[^)]*(\\))`), (o, c) => `${o}${newLabel}${c}`],
-    [new RegExp(`((?:^|[^A-Za-z0-9_.-])${escaped})(\\{)[^}]*(\\})`), (o, c) => `${o}${newLabel}${c}`],
-  ];
-  for (const [re, fmt] of patterns) {
-    if (re.test(line)) {
-      return line.replace(re, (_m, prefix: string, open: string, close: string) => `${prefix}${fmt(open, close)}`);
-    }
-  }
-  return undefined;
-};
-
 export const renameCuratedFlowNode = (
   source: string,
   model: FlowchartModel,
@@ -608,14 +627,11 @@ export const renameCuratedFlowNode = (
 
   const lines = source.split(/\r?\n/);
   if (model.kind === "flowchart") {
-    for (let i = 0; i < lines.length; i++) {
-      const l = lines[i] ?? "";
-      if (l.trim().startsWith("%%")) continue;
-      const replaced = replaceFlowNodeBracketLabel(l, nodeId, clean);
-      if (replaced !== undefined) {
-        lines[i] = replaced;
-        return lines.join("\n");
-      }
+    const decl = findFlowNodeDeclaration(lines, nodeId);
+    if (decl !== undefined) {
+      const l = lines[decl.line] ?? "";
+      lines[decl.line] = `${l.slice(0, decl.start)}${decl.open}${clean}${decl.close}${l.slice(decl.end)}`;
+      return lines.join("\n");
     }
     // Bare node without inline label: append a standalone label declaration
     let insertAt = lines.length;
@@ -915,5 +931,896 @@ export const reconnectCuratedErRelationship = (
     { from: entityId, to: fixedId },
     true,
   );
+  return lines.join("\n");
+};
+
+/* ============================================================================
+ * SHARED HELPERS FOR STRUCTURAL EDITS
+ * ============================================================================ */
+
+const ID_CLASS = "A-Za-z0-9_.-";
+
+const mentionsId = (text: string, id: string): boolean =>
+  new RegExp(`(^|[^${ID_CLASS}])${escapeRegex(id)}([^${ID_CLASS}]|$)`).test(text);
+
+/** A Flowchart line with comments and label text removed, so only node ids and operators are left. */
+const flowStructure = (line: string): string => {
+  let s = line.replace(/%%.*$/, "").replace(/"[^"]*"/g, '""').replace(/\|[^|]*\|/g, "||");
+  for (let i = 0; i < 6; i++) {
+    const next = s.replace(/\[[^[\]]*\]|\([^()]*\)|\{[^{}]*\}/g, "");
+    if (next === s) break;
+    s = next;
+  }
+  return s;
+};
+
+/** A State line with its description (the text after `:`) and quoted names removed. */
+const stateStructure = (line: string): string =>
+  line.replace(/%%.*$/, "").replace(/"[^"]*"/g, '""').replace(/:.*$/, "");
+
+const splitIds = (text: string): Array<string> =>
+  text
+    .split(/[,\s]+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+
+const ARC_ID_LIST_RE = /^(\s*%%\s*@arc\s+(?:focal-nodes?|band\s+(?:above|below)(?:\s+"[^"]*")?)\s*:)(.*)$/i;
+const ARC_EDGE_LIST_RE = /^(\s*%%\s*@arc\s+focal-edges?\s*:)(.*)$/i;
+const ARC_EDGE_ENTRY_RE = /^([^\s>]+?)\s*[-.=]+>\s*([^\s>]+)$/;
+
+/** Removes every `%% @arc` reference to a node or entity that no longer exists. */
+const dropIdFromArcAnnotations = (lines: ReadonlyArray<string>, id: string): Array<string> => {
+  const nodeRe = new RegExp(`^\\s*%%\\s*@arc\\s+node\\s+${escapeRegex(id)}(\\s|$)`, "i");
+  const out: Array<string> = [];
+  for (const raw of lines) {
+    if (nodeRe.test(raw)) continue;
+    const list = ARC_ID_LIST_RE.exec(raw);
+    if (list !== null) {
+      const ids = splitIds(list[2] ?? "");
+      if (ids.includes(id)) {
+        const rest = ids.filter((x) => x !== id);
+        if (rest.length > 0) out.push(`${list[1]} ${rest.join(", ")}`);
+        continue;
+      }
+    }
+    const edges = ARC_EDGE_LIST_RE.exec(raw);
+    if (edges !== null) {
+      const parts = (edges[2] ?? "")
+        .split(",")
+        .map((p) => p.trim())
+        .filter((p) => p.length > 0);
+      const rest = parts.filter((part) => {
+        const m = ARC_EDGE_ENTRY_RE.exec(part);
+        return m === null || (m[1] !== id && m[2] !== id);
+      });
+      if (rest.length !== parts.length) {
+        if (rest.length > 0) out.push(`${edges[1]} ${rest.join(", ")}`);
+        continue;
+      }
+    }
+    out.push(raw);
+  }
+  return out;
+};
+
+/** Points every `%% @arc` reference at an entity's new name. */
+const renameIdInArcAnnotations = (
+  lines: ReadonlyArray<string>,
+  id: string,
+  nextId: string,
+): Array<string> => {
+  const nodeRe = new RegExp(`^(\\s*%%\\s*@arc\\s+node\\s+)${escapeRegex(id)}(\\s.*|)$`, "i");
+  return lines.map((raw) => {
+    const node = nodeRe.exec(raw);
+    if (node !== null) return `${node[1]}${nextId}${node[2]}`;
+    const list = ARC_ID_LIST_RE.exec(raw);
+    if (list !== null) {
+      const ids = splitIds(list[2] ?? "");
+      return ids.includes(id) ? `${list[1]} ${ids.map((x) => (x === id ? nextId : x)).join(", ")}` : raw;
+    }
+    const edges = ARC_EDGE_LIST_RE.exec(raw);
+    if (edges !== null) {
+      const parts = (edges[2] ?? "")
+        .split(",")
+        .map((p) => p.trim())
+        .filter((p) => p.length > 0)
+        .map((part) => {
+          const m = ARC_EDGE_ENTRY_RE.exec(part);
+          if (m === null || (m[1] !== id && m[2] !== id)) return part;
+          return `${m[1] === id ? nextId : m[1]}->${m[2] === id ? nextId : m[2]}`;
+        });
+      return `${edges[1]} ${parts.join(", ")}`;
+    }
+    return raw;
+  });
+};
+
+const endOfContent = (lines: ReadonlyArray<string>): number => {
+  let at = lines.length;
+  while (at > 0 && (lines[at - 1] ?? "").trim() === "") at -= 1;
+  return at;
+};
+
+/**
+ * A node that was only ever named on a line being removed would vanish with it. This puts a bare
+ * line for each such id back where the removed line was, so deleting an edge never deletes a box.
+ */
+const restoreOrphans = (
+  out: Array<string>,
+  candidates: ReadonlyArray<{ readonly at: number; readonly indent: string; readonly id: string }>,
+  structure: (line: string) => string,
+): void => {
+  const seen = new Set<string>();
+  for (const c of [...candidates].sort((a, b) => b.at - a.at)) {
+    if (seen.has(c.id)) continue;
+    seen.add(c.id);
+    if (out.some((l) => !l.trim().startsWith("%%") && mentionsId(structure(l), c.id))) continue;
+    out.splice(Math.min(c.at, out.length), 0, `${c.indent}${c.id}`);
+  }
+};
+
+/* ============================================================================
+ * DELETING NODES AND STATES
+ * ============================================================================ */
+
+const deleteFlowchartNode = (source: string, nodeId: string): string => {
+  const out: Array<string> = [];
+  const orphans: Array<{ at: number; indent: string; id: string }> = [];
+  for (const raw of source.split(/\r?\n/)) {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith("%%")) {
+      out.push(raw);
+      continue;
+    }
+    const edge = parseSimpleFlowEdgeLine(raw, 0);
+    if (edge !== undefined && (edge.fromId === nodeId || edge.toId === nodeId)) {
+      const otherToken = edge.fromId === nodeId ? edge.toToken : edge.fromToken;
+      const otherId = edge.fromId === nodeId ? edge.toId : edge.fromId;
+      if (otherId !== nodeId) {
+        // Keep the other node's label and shape when this line declared it.
+        if (otherToken !== otherId) out.push(`${edge.indent}${otherToken}`);
+        else orphans.push({ at: out.length, indent: edge.indent, id: otherId });
+      }
+      continue;
+    }
+    if (isSingleNodeToken(trimmed) && extractFlowTokenId(trimmed) === nodeId) continue;
+    const statement = /^(?:style|click)\s+(\S+)/.exec(trimmed);
+    if (statement !== null && statement[1] === nodeId) continue;
+    const classLine = /^(\s*class\s+)(\S+)(\s+.+)$/.exec(raw);
+    if (classLine !== null) {
+      const ids = (classLine[2] ?? "").split(",");
+      if (ids.includes(nodeId)) {
+        const rest = ids.filter((x) => x !== nodeId);
+        if (rest.length > 0) out.push(`${classLine[1]}${rest.join(",")}${classLine[3]}`);
+        continue;
+      }
+    }
+    out.push(raw);
+  }
+  // A line this could not take apart (a chain, a node list) still names the node: change nothing.
+  if (out.some((l) => !l.trim().startsWith("%%") && mentionsId(flowStructure(l), nodeId))) return source;
+  restoreOrphans(out, orphans, flowStructure);
+  return dropIdFromArcAnnotations(out, nodeId).join("\n");
+};
+
+/** Drops lines by index, then puts back a bare line for any state only those lines named. */
+const removeStateLines = (
+  lines: ReadonlyArray<string>,
+  remove: ReadonlySet<number>,
+  deletedId?: string,
+): Array<string> => {
+  const out: Array<string> = [];
+  const orphans: Array<{ at: number; indent: string; id: string }> = [];
+  lines.forEach((raw, i) => {
+    if (!remove.has(i)) {
+      out.push(raw);
+      return;
+    }
+    const t = parseStateTransitionLine(raw, 0);
+    if (t === undefined) return;
+    for (const name of [t.from, t.to]) {
+      if (name !== "[*]" && name !== deletedId) orphans.push({ at: out.length, indent: t.indent, id: name });
+    }
+  });
+  restoreOrphans(out, orphans, stateStructure);
+  return out;
+};
+
+const deleteStateNode = (source: string, model: FlowchartModel, nodeId: string): string => {
+  const node = model.nodes.find((n) => n.id === nodeId);
+  if (node === undefined) return source;
+  const lines = source.split(/\r?\n/);
+  const remove = new Set<number>();
+
+  if (node.shape === "note") {
+    const link = model.edges.find((e) => e.note !== undefined && (e.from === nodeId || e.to === nodeId));
+    if (link === undefined) return source;
+    const target = link.from === nodeId ? link.to : link.from;
+    const noteRe = new RegExp(`^\\s*note\\s+${link.note}\\s+of\\s+${escapeRegex(target)}\\s*(:.*)?$`, "i");
+    for (let i = 0; i < lines.length; i++) {
+      const m = noteRe.exec(lines[i] ?? "");
+      if (m === null) continue;
+      remove.add(i);
+      if (m[1] !== undefined) continue;
+      for (let j = i + 1; j < lines.length; j++) {
+        remove.add(j);
+        if (/^\s*end\s+note\s*$/i.test(lines[j] ?? "")) break;
+      }
+    }
+    return remove.size === 0 ? source : lines.filter((_, i) => !remove.has(i)).join("\n");
+  }
+
+  if (node.shape === "start" || node.shape === "end") {
+    // A marker has no line of its own: it goes when the transitions that use it go.
+    for (const edge of model.edges) {
+      if (edge.note !== undefined || (edge.from !== nodeId && edge.to !== nodeId)) continue;
+      const line = findFlowLineForEdge(source, model, edge);
+      if (line !== undefined) remove.add(line - 1);
+    }
+    return remove.size === 0 ? source : removeStateLines(lines, remove).join("\n");
+  }
+
+  const escaped = escapeRegex(nodeId);
+  const declRe = new RegExp(
+    `^\\s*(?:state\\s+(?:"[^"]*"\\s+as\\s+)?${escaped}(?:\\s*<<[^>]*>>)?|${escaped}(?:\\s*:.*)?)\\s*$`,
+  );
+  const noteRe = new RegExp(`^\\s*note\\s+(?:left|right)\\s+of\\s+${escaped}\\s*(:.*)?$`, "i");
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i] ?? "";
+    if (raw.trim().startsWith("%%") || remove.has(i)) continue;
+    const t = parseStateTransitionLine(raw, 0);
+    if (t !== undefined) {
+      if (t.from === nodeId || t.to === nodeId) remove.add(i);
+      continue;
+    }
+    if (declRe.test(raw)) {
+      remove.add(i);
+      continue;
+    }
+    const note = noteRe.exec(raw);
+    if (note !== null) {
+      remove.add(i);
+      if (note[1] !== undefined) continue;
+      for (let j = i + 1; j < lines.length; j++) {
+        remove.add(j);
+        if (/^\s*end\s+note\s*$/i.test(lines[j] ?? "")) break;
+      }
+    }
+  }
+  if (remove.size === 0) return source;
+  const out = removeStateLines(lines, remove, nodeId);
+  if (out.some((l) => !l.trim().startsWith("%%") && mentionsId(stateStructure(l), nodeId))) return source;
+  return dropIdFromArcAnnotations(out, nodeId).join("\n");
+};
+
+/**
+ * Deletes a Flowchart node or a State, with every edge that touches it and every annotation that
+ * names it. Nodes on the other end of those edges stay. Returns the source unchanged when the node
+ * is used on a line this cannot safely rewrite.
+ */
+export const deleteCuratedFlowNode = (
+  source: string,
+  model: FlowchartModel,
+  nodeId: string,
+): string => {
+  if (!model.nodes.some((n) => n.id === nodeId)) return source;
+  return model.kind === "state"
+    ? deleteStateNode(source, model, nodeId)
+    : deleteFlowchartNode(source, nodeId);
+};
+
+/* ============================================================================
+ * FLOWCHART NODE SHAPES
+ * ============================================================================ */
+
+export type FlowEditableShape =
+  | "rect"
+  | "round"
+  | "stadium"
+  | "diamond"
+  | "circle"
+  | "doublecircle"
+  | "cylinder"
+  | "subroutine"
+  | "hexagon";
+
+/** Longest brackets first, so `((` is never read as `(`. */
+const FLOW_SHAPE_BRACKETS: ReadonlyArray<{
+  readonly shape: FlowEditableShape;
+  readonly open: string;
+  readonly close: string;
+}> = [
+  { shape: "doublecircle", open: "(((", close: ")))" },
+  { shape: "stadium", open: "([", close: "])" },
+  { shape: "cylinder", open: "[(", close: ")]" },
+  { shape: "circle", open: "((", close: "))" },
+  { shape: "subroutine", open: "[[", close: "]]" },
+  { shape: "hexagon", open: "{{", close: "}}" },
+  { shape: "rect", open: "[", close: "]" },
+  { shape: "round", open: "(", close: ")" },
+  { shape: "diamond", open: "{", close: "}" },
+];
+
+export const FLOW_SHAPES: ReadonlyArray<{ readonly shape: FlowEditableShape; readonly label: string }> = [
+  { shape: "rect", label: "Rectangle" },
+  { shape: "round", label: "Rounded" },
+  { shape: "stadium", label: "Pill" },
+  { shape: "diamond", label: "Decision" },
+  { shape: "circle", label: "Circle" },
+  { shape: "doublecircle", label: "Double circle" },
+  { shape: "cylinder", label: "Database" },
+  { shape: "subroutine", label: "Subroutine" },
+  { shape: "hexagon", label: "Hexagon" },
+];
+
+interface FlowNodeDeclaration {
+  readonly line: number;
+  /** Offset of the opening bracket in the line. */
+  readonly start: number;
+  /** Offset just past the closing bracket. */
+  readonly end: number;
+  readonly open: string;
+  readonly close: string;
+  readonly label: string;
+}
+
+/** Finds where a Flowchart node gets its label and shape: the first `Id[...]`, `Id(...)` or `Id{...}`. */
+const findFlowNodeDeclaration = (
+  lines: ReadonlyArray<string>,
+  nodeId: string,
+): FlowNodeDeclaration | undefined => {
+  const re = new RegExp(`(^|[^${ID_CLASS}])${escapeRegex(nodeId)}(?=[[({])`, "g");
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i] ?? "";
+    const trimmed = line.trim();
+    if (trimmed.startsWith("%%") || /^subgraph\b/i.test(trimmed)) continue;
+    re.lastIndex = 0;
+    for (let m = re.exec(line); m !== null; m = re.exec(line)) {
+      const start = m.index + (m[1] ?? "").length + nodeId.length;
+      const bracket = FLOW_SHAPE_BRACKETS.find((b) => line.startsWith(b.open, start));
+      if (bracket === undefined) continue;
+      const bodyStart = start + bracket.open.length;
+      let closeAt = -1;
+      if (line[bodyStart] === '"') {
+        const quoteEnd = line.indexOf('"', bodyStart + 1);
+        closeAt = quoteEnd >= 0 ? line.indexOf(bracket.close, quoteEnd + 1) : -1;
+      } else {
+        closeAt = line.indexOf(bracket.close, bodyStart);
+      }
+      if (closeAt < 0) continue;
+      return {
+        line: i,
+        start,
+        end: closeAt + bracket.close.length,
+        open: bracket.open,
+        close: bracket.close,
+        label: line.slice(bodyStart, closeAt),
+      };
+    }
+  }
+  return undefined;
+};
+
+/** Changes a Flowchart node's shape by swapping the brackets around its label. */
+export const setCuratedFlowNodeShape = (
+  source: string,
+  model: FlowchartModel,
+  nodeId: string,
+  shape: FlowEditableShape,
+): string => {
+  if (model.kind !== "flowchart") return source;
+  const node = model.nodes.find((n) => n.id === nodeId);
+  const bracket = FLOW_SHAPE_BRACKETS.find((b) => b.shape === shape);
+  if (node === undefined || bracket === undefined || node.shape === shape) return source;
+  const lines = source.split(/\r?\n/);
+  const decl = findFlowNodeDeclaration(lines, nodeId);
+  if (decl !== undefined) {
+    const line = lines[decl.line] ?? "";
+    lines[decl.line] =
+      `${line.slice(0, decl.start)}${bracket.open}${decl.label}${bracket.close}${line.slice(decl.end)}`;
+    return lines.join("\n");
+  }
+  // A bare node has no brackets yet: declare it on its own line.
+  const label = [node.label, node.sublabel].filter((x) => x !== undefined && x.length > 0).join("\n");
+  const text = (label.length > 0 ? label : nodeId).replaceAll("\n", "<br/>");
+  lines.splice(endOfContent(lines), 0, `  ${nodeId}${bracket.open}${text}${bracket.close}`);
+  return lines.join("\n");
+};
+
+/* ============================================================================
+ * SUBGRAPHS AND COMPOSITE STATES
+ * ============================================================================ */
+
+interface ClusterBlock {
+  /** 0-based line of the `subgraph` or `state … {` header. */
+  readonly start: number;
+  /** 0-based line of the matching `end` or `}`. */
+  readonly end: number;
+}
+
+const SUBGRAPH_RE = /^(\s*)subgraph\s+(.*?)\s*$/i;
+const COMPOSITE_RE = /^(\s*)state\s+(?:"([^"]*)"\s+as\s+)?([A-Za-z0-9_.-]+)\s*\{\s*$/;
+
+const subgraphHeaderId = (rest: string): string | undefined =>
+  /^([A-Za-z0-9_.-]+)(?=\s*(?:\[|$))/.exec(rest)?.[1];
+
+const subgraphHeaderTitle = (rest: string): string => {
+  const bracket = /\[\s*"?(.*?)"?\s*\]\s*$/.exec(rest);
+  if (bracket !== null) return bracket[1] ?? "";
+  return rest.replace(/^"|"$/g, "");
+};
+
+const findFlowClusterBlock = (
+  lines: ReadonlyArray<string>,
+  model: FlowchartModel,
+  clusterId: string,
+): ClusterBlock | undefined => {
+  const cluster = model.clusters.find((c) => c.id === clusterId);
+  if (cluster === undefined) return undefined;
+
+  if (model.kind === "state") {
+    for (let i = 0; i < lines.length; i++) {
+      const m = COMPOSITE_RE.exec(lines[i] ?? "");
+      if (m === null || m[3] !== clusterId) continue;
+      let depth = 1;
+      for (let j = i + 1; j < lines.length; j++) {
+        const t = (lines[j] ?? "").trim();
+        if (/\{\s*$/.test(t)) depth += 1;
+        else if (t === "}") depth -= 1;
+        if (depth === 0) return { start: i, end: j };
+      }
+      return undefined;
+    }
+    return undefined;
+  }
+
+  const closeOf = (start: number): number | undefined => {
+    let depth = 1;
+    for (let j = start + 1; j < lines.length; j++) {
+      const t = (lines[j] ?? "").trim();
+      if (/^subgraph\b/i.test(t)) depth += 1;
+      else if (/^end$/i.test(t)) depth -= 1;
+      if (depth === 0) return j;
+    }
+    return undefined;
+  };
+  const headers: Array<{ readonly at: number; readonly rest: string }> = [];
+  for (let i = 0; i < lines.length; i++) {
+    const m = SUBGRAPH_RE.exec(lines[i] ?? "");
+    if (m !== null) headers.push({ at: i, rest: m[2] ?? "" });
+  }
+  const header =
+    headers.find((h) => subgraphHeaderId(h.rest) === clusterId) ??
+    headers.find((h) => subgraphHeaderTitle(h.rest) === cluster.title);
+  if (header === undefined) return undefined;
+  const end = closeOf(header.at);
+  return end === undefined ? undefined : { start: header.at, end };
+};
+
+/** The 1-based line of a subgraph's or composite state's header. */
+export const findFlowLineForCluster = (
+  source: string,
+  model: FlowchartModel,
+  clusterId: string,
+): number | undefined => {
+  const block = findFlowClusterBlock(source.split(/\r?\n/), model, clusterId);
+  return block === undefined ? undefined : block.start + 1;
+};
+
+/** Renames a subgraph's or composite state's title, keeping its id. */
+export const renameCuratedFlowCluster = (
+  source: string,
+  model: FlowchartModel,
+  clusterId: string,
+  title: string,
+): string => {
+  const clean = title.trim().replaceAll('"', "'");
+  if (clean.length === 0) return source;
+  const lines = source.split(/\r?\n/);
+  const block = findFlowClusterBlock(lines, model, clusterId);
+  if (block === undefined) return source;
+  const raw = lines[block.start] ?? "";
+
+  if (model.kind === "state") {
+    const m = COMPOSITE_RE.exec(raw);
+    if (m === null) return source;
+    lines[block.start] = `${m[1]}state "${clean}" as ${m[3]} {`;
+    return lines.join("\n");
+  }
+
+  const m = SUBGRAPH_RE.exec(raw);
+  if (m === null) return source;
+  const id = subgraphHeaderId(m[2] ?? "");
+  const bracketed = /[\]"]/.test(clean) ? `["${clean}"]` : `[${clean}]`;
+  // A header without an id (`subgraph Some title`) gets Mermaid's generated id, so it keeps that form.
+  lines[block.start] = id === clusterId ? `${m[1]}subgraph ${id} ${bracketed}` : `${m[1]}subgraph "${clean}"`;
+  return lines.join("\n");
+};
+
+/** Removes a Flowchart subgraph's frame and keeps everything that was inside it. */
+export const unwrapCuratedFlowCluster = (
+  source: string,
+  model: FlowchartModel,
+  clusterId: string,
+): string => {
+  if (model.kind !== "flowchart") return source;
+  const lines = source.split(/\r?\n/);
+  const block = findFlowClusterBlock(lines, model, clusterId);
+  if (block === undefined) return source;
+  const out: Array<string> = [];
+  lines.forEach((raw, i) => {
+    if (i === block.start || i === block.end) return;
+    if (i > block.start && i < block.end) {
+      if (/^\s*direction\s+\w+\s*$/i.test(raw)) return;
+      out.push(raw.startsWith("    ") ? raw.slice(2) : raw);
+      return;
+    }
+    out.push(raw);
+  });
+  return out.join("\n");
+};
+
+/** Puts a Flowchart node that is in no subgraph into a new one of its own. */
+export const wrapCuratedFlowNodeInCluster = (
+  source: string,
+  model: FlowchartModel,
+  nodeId: string,
+): { readonly source: string; readonly clusterId: string; readonly line: number } | undefined => {
+  if (model.kind !== "flowchart") return undefined;
+  const node = model.nodes.find((n) => n.id === nodeId);
+  if (node === undefined || node.cluster !== undefined) return undefined;
+  const existing = new Set([...model.nodes.map((n) => n.id), ...model.clusters.map((c) => c.id)]);
+  const clusterId = findNextId(existing, "Group");
+  const lines = source.split(/\r?\n/);
+  const at = endOfContent(lines);
+  lines.splice(at, 0, `  subgraph ${clusterId} [Group]`, `    ${nodeId}`, "  end");
+  return { source: lines.join("\n"), clusterId, line: at + 1 };
+};
+
+/* ============================================================================
+ * ER ENTITIES, FIELDS AND RELATIONSHIPS
+ * ============================================================================ */
+
+const unquoteEr = (name: string): string => name.replace(/^"|"$/g, "");
+const quoteEr = (name: string): string => (/^[A-Za-z0-9_.-]+$/.test(name) ? name : `"${name}"`);
+
+const erHeaderRe = (entityId: string): RegExp =>
+  new RegExp(`^(\\s*)("?)${escapeRegex(entityId)}\\2(\\s*\\[[^\\]]*\\])?\\s*(\\{.*)?$`);
+
+/** The lines of an entity's `NAME { … }` block, 0-based and inclusive. */
+const findErBlock = (
+  lines: ReadonlyArray<string>,
+  entityId: string,
+): { readonly start: number; readonly end: number } | undefined => {
+  const re = erHeaderRe(entityId);
+  for (let i = 0; i < lines.length; i++) {
+    const m = re.exec(lines[i] ?? "");
+    if (m === null || m[4] === undefined) continue;
+    if (m[4].includes("}")) return { start: i, end: i };
+    for (let j = i + 1; j < lines.length; j++) {
+      if ((lines[j] ?? "").trim() === "}") return { start: i, end: j };
+    }
+    return undefined;
+  }
+  return undefined;
+};
+
+const erFieldLines = (lines: ReadonlyArray<string>, entityId: string): Array<number> => {
+  const block = findErBlock(lines, entityId);
+  if (block === undefined) return [];
+  const out: Array<number> = [];
+  for (let i = block.start + 1; i < block.end; i++) {
+    const t = (lines[i] ?? "").trim();
+    if (t.length > 0 && !t.startsWith("%%")) out.push(i);
+  }
+  return out;
+};
+
+const erStructure = (line: string): string => line.replace(/%%.*$/, "").replace(/:.*$/, "");
+
+/** Each relationship line in source order, with the 0-based line it is on. */
+const erRelationshipLines = (
+  lines: ReadonlyArray<string>,
+): Array<{ readonly at: number; readonly m: RegExpExecArray }> => {
+  const out: Array<{ at: number; m: RegExpExecArray }> = [];
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i] ?? "";
+    if (raw.trim().startsWith("%%")) continue;
+    const m = ER_REL_RE.exec(raw);
+    if (m !== null) out.push({ at: i, m });
+  }
+  return out;
+};
+
+/** Adds an empty entity with an `id` key and returns its name. */
+export const addCuratedErEntity = (
+  source: string,
+  model: ErModel,
+): { readonly source: string; readonly entityId: string; readonly line: number } => {
+  const entityId = findNextId(new Set(model.entities.map((e) => e.id)), "ENTITY_");
+  const lines = source.split(/\r?\n/);
+  const at = endOfContent(lines);
+  lines.splice(at, 0, `  ${entityId} {`, "    uuid id PK", "  }");
+  return { source: lines.join("\n"), entityId, line: at + 1 };
+};
+
+/**
+ * Renames an entity everywhere it is used: its block, its relationships and its annotations.
+ * An entity with an alias (`NAME["Shown name"]`) gets the alias changed instead.
+ */
+export const renameCuratedErEntity = (
+  source: string,
+  model: ErModel,
+  entityId: string,
+  newName: string,
+): { readonly source: string; readonly entityId: string } => {
+  const unchanged = { source, entityId };
+  const entity = model.entities.find((e) => e.id === entityId);
+  const typed = newName.trim();
+  if (entity === undefined || typed.length === 0) return unchanged;
+  const lines = source.split(/\r?\n/);
+
+  const header = erHeaderRe(entityId);
+  const aliasAt = lines.findIndex((l) => header.exec(l)?.[3] !== undefined);
+  if (aliasAt >= 0) {
+    const m = header.exec(lines[aliasAt] ?? "")!;
+    lines[aliasAt] = `${m[1]}${m[2]}${entityId}${m[2]}["${typed.replaceAll('"', "'")}"]${m[4] !== undefined ? ` ${m[4]}` : ""}`;
+    const next = lines.join("\n");
+    return next === source ? unchanged : { source: next, entityId };
+  }
+
+  const nextId = typed.replace(/\s+/g, "_").replace(/[^A-Za-z0-9_-]/g, "");
+  if (nextId.length === 0 || nextId === entityId || model.entities.some((e) => e.id === nextId)) {
+    return unchanged;
+  }
+  const renamed = lines.map((raw) => {
+    if (raw.trim().startsWith("%%")) return raw;
+    const rel = ER_REL_RE.exec(raw);
+    if (rel !== null) {
+      const left = unquoteEr(rel[2]!) === entityId ? nextId : rel[2]!;
+      const right = unquoteEr(rel[4]!) === entityId ? nextId : rel[4]!;
+      const label = rel[5] === undefined ? "" : ` : ${rel[5]}`;
+      return `${rel[1]}${left} ${rel[3]} ${right}${label}`;
+    }
+    const head = header.exec(raw);
+    if (head !== null) return `${head[1]}${nextId}${head[4] !== undefined ? ` ${head[4]}` : ""}`;
+    return raw;
+  });
+  return { source: renameIdInArcAnnotations(renamed, entityId, nextId).join("\n"), entityId: nextId };
+};
+
+/** Deletes an entity with its fields, every relationship that touches it and its annotations. */
+export const deleteCuratedErEntity = (source: string, model: ErModel, entityId: string): string => {
+  if (!model.entities.some((e) => e.id === entityId)) return source;
+  const lines = source.split(/\r?\n/);
+  const block = findErBlock(lines, entityId);
+  const header = erHeaderRe(entityId);
+  const out: Array<string> = [];
+  const orphans: Array<{ at: number; indent: string; id: string }> = [];
+  lines.forEach((raw, i) => {
+    if (block !== undefined && i >= block.start && i <= block.end) return;
+    if (raw.trim().startsWith("%%")) {
+      out.push(raw);
+      return;
+    }
+    const rel = ER_REL_RE.exec(raw);
+    if (rel !== null) {
+      const left = unquoteEr(rel[2]!);
+      const right = unquoteEr(rel[4]!);
+      if (left === entityId || right === entityId) {
+        const other = left === entityId ? right : left;
+        if (other !== entityId) orphans.push({ at: out.length, indent: rel[1] ?? "  ", id: other });
+        return;
+      }
+    } else if (header.test(raw)) {
+      return;
+    }
+    out.push(raw);
+  });
+  restoreOrphans(out, orphans, erStructure);
+  return dropIdFromArcAnnotations(out, entityId).join("\n");
+};
+
+/** Deletes one relationship line. Both entities stay, even one that had no block of its own. */
+export const deleteCuratedErRelationship = (
+  source: string,
+  model: ErModel,
+  relationshipIndex: number,
+): string => {
+  const rel = model.relationships.find((r) => r.index === relationshipIndex);
+  if (rel === undefined) return source;
+  const lineNum = findErLineForRelationship(source, rel);
+  if (lineNum === undefined) return source;
+  const lines = source.split(/\r?\n/);
+  const m = ER_REL_RE.exec(lines[lineNum - 1] ?? "");
+  if (m === null) return source;
+  const out = lines.filter((_, i) => i !== lineNum - 1);
+  const pair = [unquoteEr(m[2]!), unquoteEr(m[4]!)];
+  restoreOrphans(
+    out,
+    pair.map((id) => ({ at: lineNum - 1, indent: m[1] ?? "  ", id })),
+    erStructure,
+  );
+  // Drop the focal mark only when no other relationship still joins the same two entities.
+  const stillJoined = erRelationshipLines(out).some(({ m: other }) => {
+    const ends = [unquoteEr(other[2]!), unquoteEr(other[4]!)];
+    return ends.includes(pair[0]!) && ends.includes(pair[1]!);
+  });
+  if (stillJoined) return out.join("\n");
+  const focalAt = out.findIndex((l) => ARC_EDGE_LIST_RE.test(l));
+  if (focalAt < 0) return out.join("\n");
+  const focal = ARC_EDGE_LIST_RE.exec(out[focalAt]!)!;
+  const kept = (focal[2] ?? "")
+    .split(",")
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0)
+    .filter((part) => {
+      const e = ARC_EDGE_ENTRY_RE.exec(part);
+      return e === null || !(pair.includes(e[1]!) && pair.includes(e[2]!));
+    });
+  if (kept.length === 0) out.splice(focalAt, 1);
+  else out[focalAt] = `${focal[1]} ${kept.join(", ")}`;
+  return out.join("\n");
+};
+
+/** Adds a one-to-many relationship between two entities, after the last relationship line. */
+export const insertCuratedErRelationship = (
+  source: string,
+  model: ErModel,
+  fromId: string,
+  toId: string,
+): { readonly source: string; readonly relationshipIndex: number; readonly line: number } | undefined => {
+  const known = (id: string) => model.entities.some((e) => e.id === id);
+  if (fromId === toId || !known(fromId) || !known(toId)) return undefined;
+  const lines = source.split(/\r?\n/);
+  const rels = erRelationshipLines(lines);
+  const last = rels[rels.length - 1];
+  const at = last !== undefined ? last.at + 1 : findArcAnnotationInsertIndex(lines);
+  lines.splice(at, 0, `  ${quoteEr(fromId)} ||--o{ ${quoteEr(toId)} : relates`);
+  return {
+    source: lines.join("\n"),
+    relationshipIndex: last !== undefined ? rels.length : rels.filter((r) => r.at < at).length,
+    line: at + 1,
+  };
+};
+
+export type ErCardinality = "onlyOne" | "zeroOrOne" | "oneOrMore" | "zeroOrMore";
+
+export const ER_CARDINALITIES: ReadonlyArray<{ readonly value: ErCardinality; readonly label: string }> = [
+  { value: "onlyOne", label: "exactly one" },
+  { value: "zeroOrOne", label: "zero or one" },
+  { value: "oneOrMore", label: "one or more" },
+  { value: "zeroOrMore", label: "zero or more" },
+];
+
+const ER_LEFT_MARK: Readonly<Record<ErCardinality, string>> = {
+  onlyOne: "||",
+  zeroOrOne: "|o",
+  oneOrMore: "}|",
+  zeroOrMore: "}o",
+};
+const ER_RIGHT_MARK: Readonly<Record<ErCardinality, string>> = {
+  onlyOne: "||",
+  zeroOrOne: "o|",
+  oneOrMore: "|{",
+  zeroOrMore: "o{",
+};
+
+const rewriteErOperator = (
+  source: string,
+  model: ErModel,
+  relationshipIndex: number,
+  rewrite: (
+    op: { readonly left: string; readonly line: string; readonly right: string },
+    leftIsFrom: boolean,
+  ) => string,
+): string => {
+  const rel = model.relationships.find((r) => r.index === relationshipIndex);
+  if (rel === undefined) return source;
+  const lineNum = findErLineForRelationship(source, rel);
+  if (lineNum === undefined) return source;
+  const lines = source.split(/\r?\n/);
+  const m = ER_REL_RE.exec(lines[lineNum - 1] ?? "");
+  const op = m === null ? null : /^(.+?)(--|\.\.)(.+)$/.exec(m[3]!);
+  if (m === null || op === null) return source;
+  const leftIsFrom = unquoteEr(m[2]!) === rel.from.entity;
+  const nextOp = rewrite({ left: op[1]!, line: op[2]!, right: op[3]! }, leftIsFrom);
+  const label = m[5] === undefined ? "" : ` : ${m[5]}`;
+  lines[lineNum - 1] = `${m[1]}${m[2]} ${nextOp} ${m[4]}${label}`;
+  return lines.join("\n");
+};
+
+/** Sets how many rows of the entity at one end of a relationship take part in it. */
+export const setCuratedErCardinality = (
+  source: string,
+  model: ErModel,
+  relationshipIndex: number,
+  end: CuratedEdgeEnd,
+  cardinality: ErCardinality,
+): string =>
+  rewriteErOperator(source, model, relationshipIndex, (op, leftIsFrom) => {
+    const editLeft = (end === "from") === leftIsFrom;
+    return editLeft
+      ? `${ER_LEFT_MARK[cardinality]}${op.line}${op.right}`
+      : `${op.left}${op.line}${ER_RIGHT_MARK[cardinality]}`;
+  });
+
+/** Switches a relationship between identifying (solid `--`) and non-identifying (dashed `..`). */
+export const setCuratedErIdentifying = (
+  source: string,
+  model: ErModel,
+  relationshipIndex: number,
+  identifying: boolean,
+): string =>
+  rewriteErOperator(
+    source,
+    model,
+    relationshipIndex,
+    (op) => `${op.left}${identifying ? "--" : ".."}${op.right}`,
+  );
+
+/** The 1-based line of one field row of an entity. */
+export const findErLineForField = (
+  source: string,
+  entityId: string,
+  fieldIndex: number,
+): number | undefined => {
+  const at = erFieldLines(source.split(/\r?\n/), entityId)[fieldIndex];
+  return at === undefined ? undefined : at + 1;
+};
+
+/** The source text of a field row (`uuid id PK`), which is what the canvas lets you edit. */
+export const getErFieldText = (source: string, entityId: string, fieldIndex: number): string => {
+  const lines = source.split(/\r?\n/);
+  const at = erFieldLines(lines, entityId)[fieldIndex];
+  return at === undefined ? "" : (lines[at] ?? "").trim();
+};
+
+/** Adds a `text` field at the bottom of an entity, giving the entity a block if it had none. */
+export const addCuratedErField = (
+  source: string,
+  model: ErModel,
+  entityId: string,
+): { readonly source: string; readonly fieldIndex: number; readonly line: number } | undefined => {
+  const entity = model.entities.find((e) => e.id === entityId);
+  if (entity === undefined) return undefined;
+  const names = new Set(entity.fields.map((f) => f.name));
+  const name = findNextId(names, "field_");
+  const lines = source.split(/\r?\n/);
+  const block = findErBlock(lines, entityId);
+  if (block === undefined || block.start === block.end) {
+    if (block !== undefined) return undefined;
+    const at = endOfContent(lines);
+    lines.splice(at, 0, `  ${quoteEr(entityId)} {`, `    text ${name}`, "  }");
+    return { source: lines.join("\n"), fieldIndex: 0, line: at + 2 };
+  }
+  const indent = `${/^(\s*)/.exec(lines[block.start] ?? "")?.[1] ?? "  "}  `;
+  const fieldIndex = erFieldLines(lines, entityId).length;
+  lines.splice(block.end, 0, `${indent}text ${name}`);
+  return { source: lines.join("\n"), fieldIndex, line: block.end + 1 };
+};
+
+/** Replaces a field row with new text. A row needs at least a type and a name. */
+export const setCuratedErFieldText = (
+  source: string,
+  entityId: string,
+  fieldIndex: number,
+  text: string,
+): string => {
+  const clean = text.trim().replace(/\s+/g, " ");
+  if (!/^\S+\s+\S+/.test(clean) || /[{}]/.test(clean)) return source;
+  const lines = source.split(/\r?\n/);
+  const at = erFieldLines(lines, entityId)[fieldIndex];
+  if (at === undefined) return source;
+  const indent = /^(\s*)/.exec(lines[at] ?? "")?.[1] ?? "    ";
+  lines[at] = `${indent}${clean}`;
+  return lines.join("\n");
+};
+
+export const deleteCuratedErField = (source: string, entityId: string, fieldIndex: number): string => {
+  const lines = source.split(/\r?\n/);
+  const at = erFieldLines(lines, entityId)[fieldIndex];
+  if (at === undefined) return source;
+  lines.splice(at, 1);
   return lines.join("\n");
 };

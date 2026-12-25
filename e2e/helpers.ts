@@ -120,3 +120,13 @@ export const dimmedBySheet = (rgb: string): ReadonlyArray<number> =>
   (rgb.match(/\d+/g) ?? []).slice(0, 3).map((channel) => Math.round(Number(channel) * 0.75));
 
 export const rgbChannels = (rgb: string): ReadonlyArray<number> => (rgb.match(/\d+/g) ?? []).slice(0, 3).map(Number);
+
+/** The Mermaid source as the editor shows it. On a phone the editor is its own tab. */
+export const readSource = async (page: Page): Promise<string> => {
+  const editor = page.getByLabel("Mermaid diagram source");
+  if (!isMobileLayout(page)) return editor.inputValue();
+  await page.getByRole("tab", { name: "Mermaid" }).click();
+  const source = await editor.inputValue();
+  await page.getByRole("tab", { name: "Diagram" }).click();
+  return source;
+};

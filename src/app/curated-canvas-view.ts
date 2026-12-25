@@ -5,6 +5,7 @@ import { renderErSvgView } from "../engine/diagrams/er/view.ts";
 import type {
   FlowchartLayout,
   Point,
+  PositionedFlowCluster,
   PositionedFlowEdge,
   PositionedFlowNode,
 } from "../engine/diagrams/flowchart/layout.ts";
@@ -16,6 +17,7 @@ import type { ActiveCanvasDrag, CanvasSelection, CanvasTool } from "./canvas-vie
 export interface FlowchartCanvasCallbacks<Msg> {
   readonly onSelectNode: (nodeId: string) => Msg;
   readonly onSelectEdge: (edgeIndex: number) => Msg;
+  readonly onSelectCluster: (clusterId: string) => Msg;
   readonly onClearSelection: () => Msg;
   readonly onConnectClickNode: (nodeId: string) => Msg;
   readonly onHoverNode: (nodeId: string | undefined) => Msg;
@@ -24,6 +26,8 @@ export interface FlowchartCanvasCallbacks<Msg> {
 export interface ErCanvasCallbacks<Msg> {
   readonly onSelectEntity: (entityId: string) => Msg;
   readonly onSelectRelationship: (relationshipIndex: number) => Msg;
+  readonly onSelectField: (entityId: string, fieldIndex: number) => Msg;
+  readonly onConnectClickEntity: (entityId: string) => Msg;
   readonly onClearSelection: () => Msg;
 }
 
@@ -155,6 +159,42 @@ const renderFlowNodeHit = <Msg>(
       }),
     );
 };
+
+/** A subgraph or composite state is picked up by its title, the one part of it nothing else is drawn on. */
+const renderFlowClusterHit = <Msg>(
+  h: Html.H<Msg>,
+  pc: PositionedFlowCluster,
+  theme: ResolvedTheme,
+  selected: boolean,
+  cb: FlowchartCanvasCallbacks<Msg>,
+) =>
+  h.g
+    .class("ia-curated-hit", selected && "is-selected")
+    .attr("data-curated-cluster", pc.cluster.id)
+    .on("click", () => cb.onSelectCluster(pc.cluster.id))
+    .children(
+      selected
+        ? h.rect.attrs({
+            x: String(pc.x - 3),
+            y: String(pc.y - 3),
+            width: String(pc.width + 6),
+            height: String(pc.height + 6),
+            rx: "12",
+            fill: "none",
+            stroke: theme.tokens.link,
+            "stroke-width": "1.8",
+            "pointer-events": "none",
+          })
+        : undefined,
+      h.rect.attrs({
+        x: String(pc.titleBox.x - 6),
+        y: String(pc.titleBox.y - 5),
+        width: String(Math.max(44, pc.titleBox.width + 12)),
+        height: String(Math.max(26, pc.titleBox.height + 10)),
+        rx: "5",
+        fill: "transparent",
+      }),
+    );
 
 const renderFlowEdgeHit = <Msg>(
   h: Html.H<Msg>,
@@ -294,6 +334,16 @@ export const renderInteractiveFlowchartCanvas = <Msg>(
           })
           .on("click", () => cb.onClearSelection()),
 
+        ...layout.clusters.map((pc) =>
+          renderFlowClusterHit(
+            h,
+            pc,
+            theme,
+            options.selection._tag === "FlowCluster" && options.selection.clusterId === pc.cluster.id,
+            cb,
+          ),
+        ),
+
         ...layout.edges.map((pe) =>
           renderFlowEdgeHit(
             h,
@@ -346,13 +396,16 @@ const renderErEntityHit = <Msg>(
   theme: ResolvedTheme,
   selected: boolean,
   dropTarget: boolean,
+  tool: CanvasTool,
   cb: ErCanvasCallbacks<Msg>,
 ) => {
   const t = theme.tokens;
   return h.g
     .class("ia-curated-hit", selected && "is-selected")
     .attr("data-curated-entity", pe.entity.id)
-    .on("click", () => cb.onSelectEntity(pe.entity.id))
+    .on("click", () =>
+      tool === "arrow" ? cb.onConnectClickEntity(pe.entity.id) : cb.onSelectEntity(pe.entity.id),
+    )
     .children(
       selected || dropTarget
         ? h.rect.attrs({
@@ -378,6 +431,36 @@ const renderErEntityHit = <Msg>(
       }),
     );
 };
+
+/**
+ * The rows of the entity that is selected. Picking an entity comes first, then a click on one of its
+ * rows picks that field, so a click anywhere on an unselected entity still selects the entity.
+ */
+const renderErFieldHits = <Msg>(
+  h: Html.H<Msg>,
+  pe: PositionedEntity,
+  theme: ResolvedTheme,
+  selectedField: number | undefined,
+  cb: ErCanvasCallbacks<Msg>,
+) =>
+  pe.fields.map((field, index) =>
+    h.g
+      .class("ia-curated-hit", selectedField === index && "is-selected")
+      .attr("data-curated-field", `${pe.entity.id}:${index}`)
+      .on("click", () => cb.onSelectField(pe.entity.id, index))
+      .children(
+        h.rect.attrs({
+          x: String(pe.x + 2),
+          y: String(field.y),
+          width: String(pe.width - 4),
+          height: String(field.height),
+          rx: "4",
+          fill: selectedField === index ? rgba(theme.tokens.accentRgb, 0.1) : "transparent",
+          stroke: selectedField === index ? theme.tokens.link : "none",
+          "stroke-width": "1.5",
+        }),
+      ),
+  );
 
 const renderErRelationshipHit = <Msg>(
   h: Html.H<Msg>,
@@ -453,12 +536,21 @@ export const renderInteractiveErCanvas = <Msg>(
     readonly dots: boolean;
     readonly tool: CanvasTool;
     readonly selection: CanvasSelection;
+    readonly connectFromEntityId: string | undefined;
     readonly activeDrag: ActiveCanvasDrag;
   },
   cb: ErCanvasCallbacks<Msg>,
 ) => {
   const dropTargetId =
     options.activeDrag._tag === "CuratedEndpoint" ? options.activeDrag.snapNodeId : undefined;
+  const openEntityId =
+    options.tool !== "select"
+      ? undefined
+      : options.selection._tag === "ErEntity" || options.selection._tag === "ErField"
+        ? options.selection.entityId
+        : undefined;
+  const openEntity =
+    openEntityId === undefined ? undefined : layout.entities.find((e) => e.entity.id === openEntityId);
   const selectedRelationship =
     options.tool === "select" && options.selection._tag === "ErRelationship"
       ? layout.relationships.find(
@@ -518,11 +610,23 @@ export const renderInteractiveErCanvas = <Msg>(
             h,
             pe,
             theme,
-            options.selection._tag === "ErEntity" && options.selection.entityId === pe.entity.id,
-            dropTargetId === pe.entity.id,
+            (options.selection._tag === "ErEntity" || options.selection._tag === "ErField") &&
+              options.selection.entityId === pe.entity.id,
+            dropTargetId === pe.entity.id || options.connectFromEntityId === pe.entity.id,
+            options.tool,
             cb,
           ),
         ),
+
+        ...(openEntity !== undefined
+          ? renderErFieldHits(
+              h,
+              openEntity,
+              theme,
+              options.selection._tag === "ErField" ? options.selection.fieldIndex : undefined,
+              cb,
+            )
+          : []),
 
         selectedRelationship !== undefined && selectedRelationshipEnds !== undefined
           ? renderEndpointHandles(

@@ -40,9 +40,31 @@ import {
   type SequenceArrowOp,
 } from "../engine/bidirectional.ts";
 import {
+  addCuratedErEntity,
+  addCuratedErField,
   addCuratedFlowNode,
+  deleteCuratedErEntity,
+  deleteCuratedErField,
+  deleteCuratedErRelationship,
   deleteCuratedFlowEdge,
+  deleteCuratedFlowNode,
+  ER_CARDINALITIES,
+  type ErCardinality,
   findCuratedElementAtLine,
+  findErLineForField,
+  findFlowLineForCluster,
+  FLOW_SHAPES,
+  type FlowEditableShape,
+  getErFieldText,
+  insertCuratedErRelationship,
+  renameCuratedErEntity,
+  renameCuratedFlowCluster,
+  setCuratedErCardinality,
+  setCuratedErFieldText,
+  setCuratedErIdentifying,
+  setCuratedFlowNodeShape,
+  unwrapCuratedFlowCluster,
+  wrapCuratedFlowNodeInCluster,
   findErLineForEntity,
   findErLineForRelationship,
   findFlowLineForEdge,
@@ -856,6 +878,18 @@ const PolaritySchema = Schema.Literals(["dark", "light", "auto"]);
 const ToolSchema = Schema.Literals(["select", "hand", "actor", "arrow", "fragment", "note"]);
 const ArrowOpSchema = Schema.Literals(["->>", "-->>", "--)", "<<->>", "-x"]);
 const FlowEdgeStyleSchema = Schema.Literals(["-->", "-.->", "==>", "---", "<-->"]);
+const FlowShapeEditSchema = Schema.Literals([
+  "rect",
+  "round",
+  "stadium",
+  "diamond",
+  "circle",
+  "doublecircle",
+  "cylinder",
+  "subroutine",
+  "hexagon",
+]);
+const ErCardinalitySchema = Schema.Literals(["onlyOne", "zeroOrOne", "oneOrMore", "zeroOrMore"]);
 const RenderedKindSchema = Schema.Literals(["sequence", "flowchart", "er", "fallback"]);
 const RenderEngineSchema = Schema.Literals([
   "curated-sequence",
@@ -895,7 +929,13 @@ const SelectionSchema = Schema.Union([
   Schema.Struct({ _tag: Schema.Literal("Fragment"), fragmentIndex: Schema.Number }),
   Schema.Struct({ _tag: Schema.Literal("FlowNode"), nodeId: Schema.String }),
   Schema.Struct({ _tag: Schema.Literal("FlowEdge"), edgeIndex: Schema.Number }),
+  Schema.Struct({ _tag: Schema.Literal("FlowCluster"), clusterId: Schema.String }),
   Schema.Struct({ _tag: Schema.Literal("ErEntity"), entityId: Schema.String }),
+  Schema.Struct({
+    _tag: Schema.Literal("ErField"),
+    entityId: Schema.String,
+    fieldIndex: Schema.Number,
+  }),
   Schema.Struct({ _tag: Schema.Literal("ErRelationship"), relationshipIndex: Schema.Number }),
 ]);
 
@@ -1040,12 +1080,24 @@ const Message = UiSchema.TaggedEnum({
   SelectFlowEdge: { edgeIndex: Schema.Number },
   SelectErEntity: { entityId: Schema.String },
   SelectErRelationship: { relationshipIndex: Schema.Number },
+  SelectFlowCluster: { clusterId: Schema.String },
+  SelectErField: { entityId: Schema.String, fieldIndex: Schema.Number },
   ClearSelection: {},
   HoverActor: { actorId: Schema.optional(Schema.String) },
   ArrowClickActor: { actorId: Schema.String },
   ConnectClickFlowNode: { nodeId: Schema.String },
+  ConnectClickErEntity: { entityId: Schema.String },
   PlaceActor: {},
   PlaceFlowNode: {},
+  PlaceErEntity: {},
+  AddErField: {},
+  SetSelectedFlowNodeShape: { shape: FlowShapeEditSchema },
+  GroupSelectedFlowNode: {},
+  SetSelectedErCardinality: {
+    end: Schema.Literals(["from", "to"]),
+    cardinality: ErCardinalitySchema,
+  },
+  ToggleSelectedErIdentifying: {},
   PlaceFragment: { operator: Schema.Literals(["alt", "opt", "loop"]) },
   PlaceBox: {},
   PlaceNoteOnActor: { actorId: Schema.String, afterMessageIndex: Schema.optional(Schema.Number) },
@@ -1442,6 +1494,14 @@ const getDraftForSelection = (source: string, selection: CanvasSelection): strin
       selection.entityId
     );
   }
+  if (selection._tag === "ErField") {
+    return getErFieldText(source, selection.entityId, selection.fieldIndex);
+  }
+  if (selection._tag === "FlowCluster" && latestRenderedDiagram?.kind === "flowchart") {
+    return (
+      latestRenderedDiagram.model.clusters.find((c) => c.id === selection.clusterId)?.title ?? ""
+    );
+  }
   if (selection._tag === "ErRelationship" && latestRenderedDiagram?.kind === "er") {
     return (
       latestRenderedDiagram.model.relationships.find((r) => r.index === selection.relationshipIndex)
@@ -1479,6 +1539,12 @@ const getSyncedLineForSelection = (source: string, selection: CanvasSelection): 
   }
   if (selection._tag === "ErEntity") {
     return findErLineForEntity(source, selection.entityId);
+  }
+  if (selection._tag === "ErField") {
+    return findErLineForField(source, selection.entityId, selection.fieldIndex);
+  }
+  if (selection._tag === "FlowCluster" && latestRenderedDiagram?.kind === "flowchart") {
+    return findFlowLineForCluster(source, latestRenderedDiagram.model, selection.clusterId);
   }
   if (selection._tag === "ErRelationship" && latestRenderedDiagram?.kind === "er") {
     const rel = latestRenderedDiagram.model.relationships.find(
@@ -1966,6 +2032,26 @@ export const ArcDiagramApp = Html.component({
       });
     },
 
+    SelectFlowCluster: ($, { clusterId }) => {
+      const selection: CanvasSelection = { _tag: "FlowCluster", clusterId };
+      return $.evolve({
+        selection,
+        syncedLine: getSyncedLineForSelection($.model.source, selection),
+        labelDraft: getDraftForSelection($.model.source, selection),
+        popover: "none",
+      });
+    },
+
+    SelectErField: ($, { entityId, fieldIndex }) => {
+      const selection: CanvasSelection = { _tag: "ErField", entityId, fieldIndex };
+      return $.evolve({
+        selection,
+        syncedLine: getSyncedLineForSelection($.model.source, selection),
+        labelDraft: getDraftForSelection($.model.source, selection),
+        popover: "none",
+      });
+    },
+
     ClearSelection: ($) =>
       $.evolve({
         selection: { _tag: "None" },
@@ -2061,6 +2147,143 @@ export const ArcDiagramApp = Html.component({
         labelDraft: res.nodeId,
       };
       return $.set(nextModel).run(issueRender(nextModel, res.source));
+    },
+
+    ConnectClickErEntity: ($, { entityId }) => {
+      if (latestRenderedDiagram?.kind !== "er") return $.model;
+      const fromId = $.model.arrowFromActorId;
+      if (fromId === undefined) {
+        return $.evolve({ arrowFromActorId: entityId, selection: { _tag: "ErEntity", entityId } });
+      }
+      const inserted = insertCuratedErRelationship(
+        $.model.source,
+        latestRenderedDiagram.model,
+        fromId,
+        entityId,
+      );
+      if (inserted === undefined) return $.evolve({ arrowFromActorId: undefined });
+      const nextModel: Model = {
+        ...$.model,
+        ...pushSourceChange($.model, inserted.source),
+        arrowFromActorId: undefined,
+        tool: "select",
+        selection: { _tag: "ErRelationship", relationshipIndex: inserted.relationshipIndex },
+        syncedLine: inserted.line,
+        labelDraft: "relates",
+      };
+      return $.set(nextModel).run(issueRender(nextModel, inserted.source));
+    },
+
+    PlaceErEntity: ($) => {
+      if (latestRenderedDiagram?.kind !== "er") return $.model;
+      const res = addCuratedErEntity($.model.source, latestRenderedDiagram.model);
+      const nextModel: Model = {
+        ...$.model,
+        ...pushSourceChange($.model, res.source),
+        tool: "select",
+        selection: { _tag: "ErEntity", entityId: res.entityId },
+        syncedLine: res.line,
+        labelDraft: res.entityId,
+      };
+      return $.set(nextModel).run(issueRender(nextModel, res.source));
+    },
+
+    AddErField: ($) => {
+      const sel = $.model.selection;
+      if (
+        latestRenderedDiagram?.kind !== "er" ||
+        (sel._tag !== "ErEntity" && sel._tag !== "ErField")
+      ) {
+        return $.model;
+      }
+      const res = addCuratedErField($.model.source, latestRenderedDiagram.model, sel.entityId);
+      if (res === undefined) return $.model;
+      const selection: CanvasSelection = {
+        _tag: "ErField",
+        entityId: sel.entityId,
+        fieldIndex: res.fieldIndex,
+      };
+      const nextModel: Model = {
+        ...$.model,
+        ...pushSourceChange($.model, res.source),
+        selection,
+        syncedLine: res.line,
+        labelDraft: getDraftForSelection(res.source, selection),
+      };
+      return $.set(nextModel).run(issueRender(nextModel, res.source));
+    },
+
+    SetSelectedFlowNodeShape: ($, { shape }) => {
+      if ($.model.selection._tag !== "FlowNode" || latestRenderedDiagram?.kind !== "flowchart") {
+        return $.model;
+      }
+      const nextSource = setCuratedFlowNodeShape(
+        $.model.source,
+        latestRenderedDiagram.model,
+        $.model.selection.nodeId,
+        shape,
+      );
+      if (nextSource === $.model.source) return $.model;
+      const nextModel: Model = {
+        ...$.model,
+        ...pushSourceChange($.model, nextSource),
+        syncedLine: findFlowLineForNode(nextSource, $.model.selection.nodeId, "flowchart"),
+      };
+      return $.set(nextModel).run(issueRender(nextModel, nextSource));
+    },
+
+    GroupSelectedFlowNode: ($) => {
+      if ($.model.selection._tag !== "FlowNode" || latestRenderedDiagram?.kind !== "flowchart") {
+        return $.model;
+      }
+      const res = wrapCuratedFlowNodeInCluster(
+        $.model.source,
+        latestRenderedDiagram.model,
+        $.model.selection.nodeId,
+      );
+      if (res === undefined) return $.model;
+      const nextModel: Model = {
+        ...$.model,
+        ...pushSourceChange($.model, res.source),
+        selection: { _tag: "FlowCluster", clusterId: res.clusterId },
+        syncedLine: res.line,
+        labelDraft: "Group",
+      };
+      return $.set(nextModel).run(issueRender(nextModel, res.source));
+    },
+
+    SetSelectedErCardinality: ($, { end, cardinality }) => {
+      if ($.model.selection._tag !== "ErRelationship" || latestRenderedDiagram?.kind !== "er") {
+        return $.model;
+      }
+      const nextSource = setCuratedErCardinality(
+        $.model.source,
+        latestRenderedDiagram.model,
+        $.model.selection.relationshipIndex,
+        end,
+        cardinality,
+      );
+      if (nextSource === $.model.source) return $.model;
+      const nextModel: Model = { ...$.model, ...pushSourceChange($.model, nextSource) };
+      return $.set(nextModel).run(issueRender(nextModel, nextSource));
+    },
+
+    ToggleSelectedErIdentifying: ($) => {
+      const sel = $.model.selection;
+      if (sel._tag !== "ErRelationship" || latestRenderedDiagram?.kind !== "er") return $.model;
+      const rel = latestRenderedDiagram.model.relationships.find(
+        (r) => r.index === sel.relationshipIndex,
+      );
+      if (rel === undefined) return $.model;
+      const nextSource = setCuratedErIdentifying(
+        $.model.source,
+        latestRenderedDiagram.model,
+        sel.relationshipIndex,
+        !rel.identifying,
+      );
+      if (nextSource === $.model.source) return $.model;
+      const nextModel: Model = { ...$.model, ...pushSourceChange($.model, nextSource) };
+      return $.set(nextModel).run(issueRender(nextModel, nextSource));
     },
 
     PlaceFragment: ($, { operator }) => {
@@ -2315,6 +2538,7 @@ export const ArcDiagramApp = Html.component({
     CommitLabelDraft: ($) => {
       const draft = $.model.labelDraft.trim();
       let nextSource = $.model.source;
+      let nextSelection: Model["selection"] = $.model.selection;
       if ($.model.selection._tag === "Message") {
         if (draft.length === 0) return $.model;
         nextSource = renameMessage($.model.source, $.model.selection.messageIndex, draft);
@@ -2361,9 +2585,39 @@ export const ArcDiagramApp = Html.component({
           $.model.selection.relationshipIndex,
           draft,
         );
+      } else if ($.model.selection._tag === "ErEntity" && latestRenderedDiagram?.kind === "er") {
+        const renamed = renameCuratedErEntity(
+          $.model.source,
+          latestRenderedDiagram.model,
+          $.model.selection.entityId,
+          draft,
+        );
+        nextSource = renamed.source;
+        nextSelection = { _tag: "ErEntity", entityId: renamed.entityId };
+      } else if ($.model.selection._tag === "ErField") {
+        nextSource = setCuratedErFieldText(
+          $.model.source,
+          $.model.selection.entityId,
+          $.model.selection.fieldIndex,
+          draft,
+        );
+      } else if (
+        $.model.selection._tag === "FlowCluster" &&
+        latestRenderedDiagram?.kind === "flowchart"
+      ) {
+        nextSource = renameCuratedFlowCluster(
+          $.model.source,
+          latestRenderedDiagram.model,
+          $.model.selection.clusterId,
+          draft,
+        );
       }
       if (nextSource === $.model.source) return $.model;
-      const nextModel: Model = { ...$.model, ...pushSourceChange($.model, nextSource) };
+      const nextModel: Model = {
+        ...$.model,
+        ...pushSourceChange($.model, nextSource),
+        selection: nextSelection,
+      };
       return $.set(nextModel).run(issueRender(nextModel, nextSource));
     },
 
@@ -2388,12 +2642,60 @@ export const ArcDiagramApp = Html.component({
           latestRenderedDiagram.model,
           $.model.selection.edgeIndex,
         );
+      } else if (
+        $.model.selection._tag === "FlowNode" &&
+        latestRenderedDiagram?.kind === "flowchart"
+      ) {
+        nextSource = deleteCuratedFlowNode(
+          $.model.source,
+          latestRenderedDiagram.model,
+          $.model.selection.nodeId,
+        );
+        if (nextSource === $.model.source) {
+          // The node sits on a line this cannot take apart, such as a chain `A --> B --> C`.
+          return $.evolve({ toast: "Edit this one in the Mermaid source" }).run(
+            ToastTimerCommand.make(),
+          );
+        }
+      } else if (
+        $.model.selection._tag === "FlowCluster" &&
+        latestRenderedDiagram?.kind === "flowchart"
+      ) {
+        nextSource = unwrapCuratedFlowCluster(
+          $.model.source,
+          latestRenderedDiagram.model,
+          $.model.selection.clusterId,
+        );
+      } else if ($.model.selection._tag === "ErEntity" && latestRenderedDiagram?.kind === "er") {
+        nextSource = deleteCuratedErEntity(
+          $.model.source,
+          latestRenderedDiagram.model,
+          $.model.selection.entityId,
+        );
+      } else if (
+        $.model.selection._tag === "ErRelationship" &&
+        latestRenderedDiagram?.kind === "er"
+      ) {
+        nextSource = deleteCuratedErRelationship(
+          $.model.source,
+          latestRenderedDiagram.model,
+          $.model.selection.relationshipIndex,
+        );
+      } else if ($.model.selection._tag === "ErField") {
+        nextSource = deleteCuratedErField(
+          $.model.source,
+          $.model.selection.entityId,
+          $.model.selection.fieldIndex,
+        );
       }
       if (nextSource === $.model.source) return $.model;
       const nextModel: Model = {
         ...$.model,
         ...pushSourceChange($.model, nextSource),
-        selection: { _tag: "None" },
+        selection:
+          $.model.selection._tag === "ErField"
+            ? { _tag: "ErEntity", entityId: $.model.selection.entityId }
+            : { _tag: "None" },
         syncedLine: undefined,
         labelDraft: "",
       };
@@ -2837,7 +3139,13 @@ export const ArcDiagramApp = Html.component({
         if (lower === "h") return Message.SetTool({ tool: "hand" });
         if (lower === "a" && model.renderedKind === "sequence") return Message.PlaceActor();
         if (lower === "a" && model.renderedKind === "flowchart") return Message.PlaceFlowNode();
-        if (lower === "c" && (model.renderedKind === "sequence" || model.renderedKind === "flowchart")) {
+        if (lower === "a" && model.renderedKind === "er") return Message.PlaceErEntity();
+        if (
+          lower === "c" &&
+          (model.renderedKind === "sequence" ||
+            model.renderedKind === "flowchart" ||
+            model.renderedKind === "er")
+        ) {
           return Message.SetTool({ tool: "arrow" });
         }
         if (lower === "f" && model.renderedKind === "sequence") {
@@ -2918,6 +3226,7 @@ export const ArcDiagramApp = Html.component({
           {
             onSelectNode: (nodeId) => Message.SelectFlowNode({ nodeId }),
             onSelectEdge: (edgeIndex) => Message.SelectFlowEdge({ edgeIndex }),
+            onSelectCluster: (clusterId) => Message.SelectFlowCluster({ clusterId }),
             onClearSelection: () => Message.ClearSelection(),
             onConnectClickNode: (nodeId) => Message.ConnectClickFlowNode({ nodeId }),
             onHoverNode: (nodeId) => Message.HoverActor({ actorId: nodeId }),
@@ -2934,12 +3243,15 @@ export const ArcDiagramApp = Html.component({
             dots: model.dots,
             tool: model.tool,
             selection: model.selection,
+            connectFromEntityId: model.tool === "arrow" ? model.arrowFromActorId : undefined,
             activeDrag: model.activeDrag as ActiveCanvasDrag,
           },
           {
             onSelectEntity: (entityId) => Message.SelectErEntity({ entityId }),
             onSelectRelationship: (relationshipIndex) =>
               Message.SelectErRelationship({ relationshipIndex }),
+            onSelectField: (entityId, fieldIndex) => Message.SelectErField({ entityId, fieldIndex }),
+            onConnectClickEntity: (entityId) => Message.ConnectClickErEntity({ entityId }),
             onClearSelection: () => Message.ClearSelection(),
           },
         );
@@ -2980,6 +3292,26 @@ export const ArcDiagramApp = Html.component({
         ),
       );
     };
+
+    const renderDraftInput = (label: string, placeholder?: string, code = false) =>
+      h.input
+        .class("inline-label-input", code && "is-code")
+        .attr("aria-label", label)
+        .attr("placeholder", placeholder)
+        .value(model.labelDraft)
+        .on("input", ({ value }) => Message.ChangedLabelDraft({ value }))
+        .on("blur", Message.CommitLabelDraft())
+        .on("keydown", ({ key }) => (key === "Enter" ? Message.CommitLabelDraft() : undefined), {
+          preventDefault: true,
+        });
+
+    const renderDeleteButton = (label: string) =>
+      h.button
+        .class("icon-btn is-danger")
+        .attr("title", label)
+        .attr("aria-label", label)
+        .on("click", Message.DeleteSelected())
+        .children(Icons.TrashIcon(h));
 
     const renderSelectionInspector = () => {
       const sel = model.selection;
@@ -3245,6 +3577,23 @@ export const ArcDiagramApp = Html.component({
                   ),
                 )
             : undefined,
+          !isSpecial && fModel.kind === "flowchart"
+            ? h.select
+                .class("role-select")
+                .attr("aria-label", "Node shape")
+                .value(node.shape)
+                .on("change", ({ value }) =>
+                  Message.SetSelectedFlowNodeShape({ shape: value as FlowEditableShape }),
+                )
+                .children(
+                  ...FLOW_SHAPES.map((item) =>
+                    h.option
+                      .attr("value", item.shape)
+                      .selected(item.shape === node.shape)
+                      .children(item.label),
+                  ),
+                )
+            : undefined,
           !isSpecial
             ? h.button
                 .class("icon-btn", isFocal && "is-active")
@@ -3252,6 +3601,30 @@ export const ArcDiagramApp = Html.component({
                 .on("click", Message.ToggleSelectedCuratedFocal())
                 .children(Icons.SparklesIcon(h))
             : undefined,
+          !isSpecial && fModel.kind === "flowchart" && node.cluster === undefined
+            ? h.button
+                .class("icon-btn")
+                .attr("title", "Put this node in a new group")
+                .on("click", Message.GroupSelectedFlowNode())
+                .children(Icons.BracketsIcon(h), "Group")
+            : undefined,
+          renderDeleteButton(
+            node.shape === "note"
+              ? "Delete note"
+              : fModel.kind === "state"
+                ? "Delete state"
+                : "Delete node",
+          ),
+        );
+      }
+
+      if (sel._tag === "FlowCluster" && latestRenderedDiagram?.kind === "flowchart") {
+        const fModel = latestRenderedDiagram.model;
+        if (!fModel.clusters.some((c) => c.id === sel.clusterId)) return undefined;
+        return h.div.class("floating-pill sub-pill").children(
+          h.span.class("type-badge").children(fModel.kind === "state" ? "COMPOSITE" : "GROUP"),
+          renderDraftInput(fModel.kind === "state" ? "Composite state name" : "Group title"),
+          fModel.kind === "flowchart" ? renderDeleteButton("Ungroup (keeps the nodes)") : undefined,
         );
       }
 
@@ -3318,7 +3691,7 @@ export const ArcDiagramApp = Html.component({
         const isFocal = entity.role === "focal";
         return h.div.class("floating-pill sub-pill").children(
           h.span.class("type-badge").children(entity.join ? "JOIN" : "ENTITY"),
-          h.span.class("hint-banner").children(entity.label),
+          renderDraftInput("Entity name"),
           h.span.class("pill-sep"),
           h.select
             .class("role-select")
@@ -3337,6 +3710,27 @@ export const ArcDiagramApp = Html.component({
             .attr("title", "Toggle focal entity")
             .on("click", Message.ToggleSelectedCuratedFocal())
             .children(Icons.SparklesIcon(h)),
+          h.button
+            .class("icon-btn")
+            .attr("title", "Add a field")
+            .on("click", Message.AddErField())
+            .children(Icons.PlusIcon(h), "Field"),
+          renderDeleteButton("Delete entity"),
+        );
+      }
+
+      if (sel._tag === "ErField" && latestRenderedDiagram?.kind === "er") {
+        const entity = latestRenderedDiagram.model.entities.find((e) => e.id === sel.entityId);
+        if (entity === undefined || entity.fields[sel.fieldIndex] === undefined) return undefined;
+        return h.div.class("floating-pill sub-pill").children(
+          h.span.class("type-badge").children("FIELD"),
+          renderDraftInput("Field: type, name, then keys", "type name PK", true),
+          h.button
+            .class("icon-btn")
+            .attr("title", "Add a field")
+            .on("click", Message.AddErField())
+            .children(Icons.PlusIcon(h), "Field"),
+          renderDeleteButton("Delete field"),
         );
       }
 
@@ -3365,6 +3759,32 @@ export const ArcDiagramApp = Html.component({
             .attr("title", "Toggle focal relationship")
             .on("click", Message.ToggleSelectedCuratedFocal())
             .children(Icons.SparklesIcon(h)),
+          h.span.class("pill-sep"),
+          ...(["from", "to"] as const).map((end) =>
+            h.select
+              .class("role-select")
+              .attr("aria-label", `How many ${rel[end].entity}`)
+              .value(rel[end].cardinality)
+              .on("change", ({ value }) =>
+                Message.SetSelectedErCardinality({ end, cardinality: value as ErCardinality }),
+              )
+              .children(
+                ...ER_CARDINALITIES.map((item) =>
+                  h.option
+                    .attr("value", item.value)
+                    .selected(item.value === rel[end].cardinality)
+                    .children(`${item.label} ${rel[end].entity}`),
+                ),
+              ),
+          ),
+          h.button
+            .class("icon-btn arrow-op-btn", !rel.identifying && "is-active")
+            .attr("title", "Dashed line: the two can exist without each other")
+            .attr("aria-label", "Non-identifying relationship")
+            .attr("aria-pressed", rel.identifying ? "false" : "true")
+            .on("click", Message.ToggleSelectedErIdentifying())
+            .children(".."),
+          renderDeleteButton("Delete relationship"),
         );
       }
 
@@ -3378,13 +3798,15 @@ export const ArcDiagramApp = Html.component({
         const isState =
           latestRenderedDiagram?.kind === "flowchart" &&
           latestRenderedDiagram.model.kind === "state";
-        const unit = isState ? "state" : isFlow ? "node" : "actor";
+        const isEr = model.renderedKind === "er";
+        const unit = isEr ? "entity" : isState ? "state" : isFlow ? "node" : "actor";
         const hintText =
           model.arrowFromActorId === undefined
             ? model.isMobile
               ? `Tap source ${unit}`
               : `Click source ${unit}`
             : `From ${model.arrowFromActorId} -> ${model.isMobile ? "tap target" : "click target"}`;
+        if (isEr) return h.div.class("floating-pill hint-banner").children(hintText);
         if (isFlow) {
           if (isState) {
             return h.div.class("floating-pill hint-banner").children(hintText);
@@ -3779,26 +4201,32 @@ export const ArcDiagramApp = Html.component({
                               .attr("aria-label", "Pan")
                               .on("click", Message.SetTool({ tool: "hand" }))
                               .children(Icons.HandIcon(h, 18)),
-                            model.renderedKind === "sequence" || model.renderedKind === "flowchart"
+                            model.renderedKind !== "fallback"
                               ? h.button
                                   .class("mobile-tool-btn")
                                   .attr(
                                     "aria-label",
-                                    model.renderedKind === "flowchart" ? "Add node" : "Add actor",
+                                    model.renderedKind === "flowchart"
+                                      ? "Add node"
+                                      : model.renderedKind === "er"
+                                        ? "Add entity"
+                                        : "Add actor",
                                   )
                                   .on(
                                     "click",
                                     model.renderedKind === "flowchart"
                                       ? Message.PlaceFlowNode()
-                                      : Message.PlaceActor(),
+                                      : model.renderedKind === "er"
+                                        ? Message.PlaceErEntity()
+                                        : Message.PlaceActor(),
                                   )
                                   .children(
-                                    model.renderedKind === "flowchart"
-                                      ? Icons.PlusIcon(h, 18)
-                                      : Icons.UserPlusIcon(h, 18),
+                                    model.renderedKind === "sequence"
+                                      ? Icons.UserPlusIcon(h, 18)
+                                      : Icons.PlusIcon(h, 18),
                                   )
                               : undefined,
-                            model.renderedKind === "sequence" || model.renderedKind === "flowchart"
+                            model.renderedKind !== "fallback"
                               ? h.button
                                   .class("mobile-tool-btn", model.tool === "arrow" && "is-active")
                                   .attr("aria-label", "Connect arrow")
@@ -4048,9 +4476,7 @@ export const ArcDiagramApp = Html.component({
               .attr("title", "Hand / Pan (H)")
               .on("click", Message.SetTool({ tool: "hand" }))
               .children(Icons.HandIcon(h), h.span.class("tool-key").children("H")),
-            model.renderedKind === "sequence" || model.renderedKind === "flowchart"
-              ? h.span.class("pill-sep")
-              : undefined,
+            model.renderedKind !== "fallback" ? h.span.class("pill-sep") : undefined,
             model.renderedKind === "sequence"
               ? h.button
                   .class("icon-btn tool-btn", model.tool === "actor" && "is-active")
@@ -4072,19 +4498,28 @@ export const ArcDiagramApp = Html.component({
                     h.span.class("tool-key").children("A"),
                   )
               : undefined,
-            model.renderedKind === "sequence" || model.renderedKind === "flowchart"
+            model.renderedKind === "er"
+              ? h.button
+                  .class("icon-btn tool-btn")
+                  .attr("title", "Add entity (A)")
+                  .on("click", Message.PlaceErEntity())
+                  .children(Icons.PlusIcon(h), "Entity", h.span.class("tool-key").children("A"))
+              : undefined,
+            model.renderedKind !== "fallback"
               ? h.button
                   .class("icon-btn tool-btn", model.tool === "arrow" && "is-active")
                   .attr(
                     "title",
                     model.renderedKind === "flowchart"
                       ? "Connect two nodes (C)"
-                      : "Draw arrow between lifelines (C)",
+                      : model.renderedKind === "er"
+                        ? "Relate two entities (C)"
+                        : "Draw arrow between lifelines (C)",
                   )
                   .on("click", Message.SetTool({ tool: "arrow" }))
                   .children(
                     Icons.ArrowRightIcon(h),
-                    model.renderedKind === "flowchart" ? "Connect" : "Arrow",
+                    model.renderedKind === "sequence" ? "Arrow" : "Connect",
                     h.span.class("tool-key").children("C"),
                   )
               : undefined,

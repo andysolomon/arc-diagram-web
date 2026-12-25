@@ -1,15 +1,5 @@
 import type { Locator, Page } from "@playwright/test";
-import { expect, isMobileLayout, openApp, selectExample, test } from "./helpers.ts";
-
-/** The Mermaid source as the editor shows it. On a phone the editor is its own tab. */
-const readSource = async (page: Page): Promise<string> => {
-  const editor = page.getByLabel("Mermaid diagram source");
-  if (!isMobileLayout(page)) return editor.inputValue();
-  await page.getByRole("tab", { name: "Mermaid" }).click();
-  const source = await editor.inputValue();
-  await page.getByRole("tab", { name: "Diagram" }).click();
-  return source;
-};
+import { expect, isMobileLayout, openApp, readSource, selectExample, test } from "./helpers.ts";
 
 const center = async (locator: Locator): Promise<{ readonly x: number; readonly y: number }> => {
   const box = (await locator.boundingBox())!;
