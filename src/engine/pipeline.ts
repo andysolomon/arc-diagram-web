@@ -24,8 +24,8 @@ import type { CuratedEngine } from "./engine.ts";
 import type { ArcDiagramError } from "./errors.ts";
 import { buildFallbackMxFile, embedDrawioContent } from "./export/drawio.ts";
 import type { Point } from "./diagrams/flowchart/layout.ts";
-import type { PinAnnotation } from "./parser/annotations.ts";
-import { pinErLayout, pinFlowchartLayout, type PinnedLayout } from "./pinned-layout.ts";
+import type { PadAnnotation, PinAnnotation } from "./parser/annotations.ts";
+import { pinErLayout, pinFlowchartLayout, type GroupSize, type PinnedLayout } from "./pinned-layout.ts";
 import { renderDiagramHtml } from "./export/html.ts";
 import { enrichSvgAccessibilityAndSource, renderCuratedSvgString } from "./export/svg.ts";
 import {
@@ -55,14 +55,24 @@ export interface PinState<L> {
   readonly offset: Point;
   /** The pins in force, by node or entity id. */
   readonly pins: Readonly<Record<string, PinAnnotation>>;
+  /** The sizes the source gives groups, by subgraph or composite id. */
+  readonly pads: Readonly<Record<string, PadAnnotation>>;
+  /** The groups that can be resized, and how large each of them is and has to be. */
+  readonly groups: Readonly<Record<string, GroupSize>>;
 }
 
-const pinWarnings = (pinned: PinnedLayout<unknown>): ReadonlyArray<string> =>
-  pinned.ignored.map(({ id, reason }) =>
+const pinWarnings = (pinned: PinnedLayout<unknown>): ReadonlyArray<string> => [
+  ...pinned.ignored.map(({ id, reason }) =>
     reason === "unknown"
       ? `ignored the pinned position of "${id}": nothing has that name`
       : `ignored the pinned position of "${id}": it is always placed automatically`,
-  );
+  ),
+  ...pinned.ignoredPads.map(({ id, reason }) =>
+    reason === "unknown"
+      ? `ignored the size of "${id}": no group has that name`
+      : `ignored the size of "${id}": it is always sized automatically`,
+  ),
+];
 
 export interface RenderedSequenceResult {
   readonly kind: "sequence";
@@ -227,7 +237,7 @@ export const renderLiveDiagram = (
               return layoutFlowchart({ ...model, bands: undefined }, layoutOptions);
             }),
           );
-          const pinned = pinFlowchartLayout(model, base, prepared.annotations.pins);
+          const pinned = pinFlowchartLayout(model, base, prepared.annotations.pins, { pads: prepared.annotations.pads });
           const layout = pinned.layout;
           warnings.push(...pinWarnings(pinned));
           const view = flowchartCuratedView({
@@ -253,7 +263,7 @@ export const renderLiveDiagram = (
             theme,
             model,
             layout,
-            pinned: { base, offset: pinned.offset, pins: pinned.pins },
+            pinned: { base, offset: pinned.offset, pins: pinned.pins, pads: prepared.annotations.pads, groups: pinned.groups },
             svg,
             width: layout.width,
             height: layout.height,
@@ -302,7 +312,7 @@ export const renderLiveDiagram = (
             theme,
             model,
             layout,
-            pinned: { base, offset: pinned.offset, pins: pinned.pins },
+            pinned: { base, offset: pinned.offset, pins: pinned.pins, pads: prepared.annotations.pads, groups: pinned.groups },
             svg,
             width: layout.width,
             height: layout.height,

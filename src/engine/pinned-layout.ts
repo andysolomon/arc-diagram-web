@@ -12,7 +12,8 @@ import {
 } from "./diagrams/flowchart/layout.ts";
 import type { FlowchartModel } from "./diagrams/flowchart/model.ts";
 import { estimateTextWidth, round4, snap4 } from "./diagrams/shared/text.ts";
-import type { PinAnnotation } from "./parser/annotations.ts";
+import { growGroup, NO_PAD, SIDES, type Drawing } from "./group-resize.ts";
+import type { PadAnnotation, PinAnnotation } from "./parser/annotations.ts";
 
 /**
  * Pinned positions, applied after the automatic layout.
@@ -26,8 +27,17 @@ import type { PinAnnotation } from "./parser/annotations.ts";
  * Each pass moves the pinned nodes, moves an unpinned node that a pinned one now covers to the
  * nearest clear spot, redraws the lines that touch a moved node as elbows between facing sides,
  * fits each subgraph around its members again, puts the labels of the redrawn lines beside
- * them, and sizes the canvas.
+ * them, moves the sides of the subgraphs the user has resized (see `group-resize.ts`), and sizes
+ * the canvas.
  */
+
+/** How far out the sides of a group are, from where the automatic layout draws them. */
+export interface GroupSize {
+  /** Where they are now. */
+  readonly pad: PadAnnotation;
+  /** The furthest in they can go, which is around the contents. */
+  readonly least: PadAnnotation;
+}
 
 export interface PinnedLayout<L> {
   readonly layout: L;
@@ -37,6 +47,10 @@ export interface PinnedLayout<L> {
   readonly pins: Readonly<Record<string, PinAnnotation>>;
   /** The pins that were not: for a name nothing has, or for something that is always placed automatically. */
   readonly ignored: ReadonlyArray<{ readonly id: string; readonly reason: "unknown" | "fixed" }>;
+  /** The groups that can be resized. Always empty for an entity relationship diagram, which has none. */
+  readonly groups: Readonly<Record<string, GroupSize>>;
+  /** The group sizes that were not applied. */
+  readonly ignoredPads: ReadonlyArray<{ readonly id: string; readonly reason: "unknown" | "fixed" }>;
 }
 
 export interface PinOptions<L> {
@@ -47,6 +61,8 @@ export interface PinOptions<L> {
   readonly hold?: { readonly offset: Point; readonly layout: L } | undefined;
   /** The node being dragged. Nothing steps out of its way until it is dropped. */
   readonly floating?: string | undefined;
+  /** The groups the user has resized, by subgraph or composite id. */
+  readonly pads?: Readonly<Record<string, PadAnnotation>> | undefined;
 }
 
 // These repeat the values the automatic layouts use, which they do not export.
@@ -301,6 +317,10 @@ export const pinnableFlowNodes = (model: FlowchartModel): ReadonlySet<string> =>
   );
 };
 
+/** The groups a user may resize: none in a diagram with bands, nor one whose name cannot be written in an annotation. */
+export const resizableGroups = (model: FlowchartModel): ReadonlySet<string> =>
+  new Set((model.bands?.length ?? 0) > 0 ? [] : model.clusters.map((c) => c.id).filter((id) => /^\S+$/.test(id)));
+
 type Side = "N" | "E" | "S" | "W";
 
 /** The sides of two boxes that face each other, or none when the boxes overlap. */
@@ -468,6 +488,32 @@ const moveEdge = <E extends { readonly points: ReadonlyArray<Point>; readonly la
     ? e
     : { ...e, points: e.points.map((p) => movedPoint(p, by)), ...(e.label !== undefined ? { label: moved(e.label, by) } : {}) };
 
+/** Places the labels of the lines that were drawn again, each clear of the labels already there. */
+const withLabels = (
+  edges: ReadonlyArray<PositionedFlowEdge>,
+  redrawn: ReadonlySet<number>,
+  solid: ReadonlyArray<Rect>,
+): ReadonlyArray<PositionedFlowEdge> => {
+  const placed: Array<Rect> = edges.flatMap((e) => (e.label !== undefined && !redrawn.has(e.edge.index) ? [e.label] : []));
+  return edges.map((e) => {
+    if (e.label === undefined || !redrawn.has(e.edge.index)) return e;
+    const others = edges.flatMap((o) => (o.edge.index === e.edge.index ? [] : segmentsOf(o.points)));
+    const at = placeLabel(e.points, e.label, solid, placed, others);
+    placed.push(at);
+    return { ...e, label: { ...e.label, x: at.x, y: at.y } };
+  });
+};
+
+const cents = (value: number): number => Math.round(value * 100) / 100;
+
+/** How far out each side of `box` is from the same side of `base`. */
+const padBetween = (base: Rect, box: Rect): PadAnnotation => ({
+  top: cents(base.y - box.y),
+  right: cents(box.x + box.width - base.x - base.width),
+  bottom: cents(box.y + box.height - base.y - base.height),
+  left: cents(base.x - box.x),
+});
+
 /**
  * Applies pinned positions to a flowchart or state diagram that the automatic layout has drawn.
  * `base` must be that layout as it came, since a pin is a place in its frame.
@@ -514,7 +560,19 @@ export const pinFlowchartLayout = (
     if (by !== undefined) delta.set(e.to, by);
   }
 
-  if (delta.size === 0 && options.hold === undefined) return { layout: base, offset: NO_OFFSET, pins: applied, ignored };
+  // ---- the groups the user has resized
+  const resizable = resizableGroups(model);
+  const pads = new Map<string, PadAnnotation>();
+  const ignoredPads: Array<{ readonly id: string; readonly reason: "unknown" | "fixed" }> = [];
+  for (const [id, pad] of Object.entries(options.pads ?? {})) {
+    if (resizable.has(id)) pads.set(id, pad);
+    else ignoredPads.push({ id, reason: model.clusters.some((c) => c.id === id) ? "fixed" : "unknown" });
+  }
+
+  if (delta.size === 0 && pads.size === 0 && options.hold === undefined) {
+    const groups = Object.fromEntries([...resizable].map((id) => [id, { pad: NO_PAD, least: NO_PAD }]));
+    return { layout: base, offset: NO_OFFSET, pins: applied, ignored, groups, ignoredPads };
+  }
 
   const nodes = base.nodes.map((n) => moveNode(n, delta.get(n.node.id)));
   const nodeById = new Map(nodes.map((n) => [n.node.id, n]));
@@ -590,24 +648,72 @@ export const pinFlowchartLayout = (
   });
 
   // ---- labels of the redrawn lines
-  const solid: ReadonlyArray<Rect> = [...nodes, ...[...clusters.values()].map((c) => c.titleBox)];
-  const placedLabels: Array<Rect> = routed.flatMap((e) => (e.label !== undefined && !routes.has(e.edge.index) ? [e.label] : []));
-  const edges = routed.map((e): PositionedFlowEdge => {
-    if (e.label === undefined || !routes.has(e.edge.index)) return e;
-    const others = routed.flatMap((o) => (o.edge.index === e.edge.index ? [] : segmentsOf(o.points)));
-    const at = placeLabel(e.points, e.label, solid, placedLabels, others);
-    placedLabels.push(at);
-    return { ...e, label: { ...e.label, x: at.x, y: at.y } };
-  });
+  const labelled = withLabels(routed, new Set(routes.keys()), [...nodes, ...[...clusters.values()].map((c) => c.titleBox)]);
+
+  // ---- groups the user has made larger than they need to be, the outer ones first
+  let drawing: Drawing = { nodes, clusters: base.clusters.map((c) => clusters.get(c.cluster.id)!), edges: labelled, dividers: base.dividers };
+  const groups: Record<string, GroupSize> = {};
+  const stale = new Set<number>();
+  const pinned = new Set(Object.keys(applied));
+  const noteOf = new Map(model.edges.flatMap((e) => (e.note !== undefined ? [[e.to, e.from] as const] : [])));
+  for (const c of [...base.clusters].sort((p, q) => p.cluster.depth - q.cluster.depth)) {
+    const id = c.cluster.id;
+    if (!resizable.has(id)) continue;
+    const least = padBetween(c, clusters.get(id)!);
+    const wanted = pads.get(id);
+    const pad = { ...least };
+    for (const side of wanted === undefined ? [] : SIDES) {
+      const grownBy = growGroup(drawing, id, side, wanted![side] - least[side], { inside, pinned, noteOf, floating: options.floating });
+      drawing = grownBy.drawing;
+      pad[side] = cents(least[side] + grownBy.by);
+      for (const index of grownBy.stale) stale.add(index);
+    }
+    groups[id] = { pad, least };
+  }
+
+  // ---- a node that made way for a group may have been moved onto a pinned one
+  const homeless = (n: PositionedFlowNode): boolean => clusterOfNode.get(n.node.id) === undefined && !pinned.has(n.node.id) && movable.has(n.node.id);
+  if (pads.size > 0 && options.floating === undefined) {
+    for (const n of drawing.nodes) {
+      const id = n.node.id;
+      if (!homeless(n) || !drawing.nodes.some((o) => pinned.has(o.node.id) && meet(o, n))) continue;
+      const others: ReadonlyArray<Rect> = [...drawing.nodes.filter((o) => o.node.id !== id), ...drawing.clusters];
+      const spot = clearSpot(n, others, YIELD_GAP);
+      const by = { x: spot.x - n.x, y: spot.y - n.y };
+      const going = new Set([id, ...[...noteOf].flatMap(([note, state]) => (state === id ? [note] : []))]);
+      drawing = {
+        ...drawing,
+        nodes: drawing.nodes.map((o) => (going.has(o.node.id) ? moveNode(o, by) : o)),
+        edges: drawing.edges.map((e) => (carried(e) && e.edge.from === id ? moveEdge(e, by) : e)),
+      };
+      for (const e of drawing.edges) if (!carried(e) && (e.edge.from === id || e.edge.to === id)) stale.add(e.edge.index);
+    }
+  }
+  if (stale.size > 0) {
+    const nodeNow = new Map(drawing.nodes.map((n) => [n.node.id, n]));
+    const groupNow = new Map(drawing.clusters.map((c) => [c.cluster.id, c]));
+    const endNow = (id: string): PositionedFlowNode => nodeNow.get(id) ?? clusterAsEnd(groupNow.get(id)!);
+    const again = drawing.edges.filter((e) => stale.has(e.edge.index) && e.points.length >= 2);
+    const rerouted = routeLegs(
+      again.map((e) => {
+        const from = endNow(e.edge.from);
+        const to = endNow(e.edge.to);
+        return { index: e.edge.index, from, to, sides: facingSides(from, to, across) };
+      }),
+      [...drawing.nodes, ...drawing.clusters],
+      drawing.edges.flatMap((e) => (stale.has(e.edge.index) ? [] : segmentsOf(e.points))),
+    );
+    const edges = drawing.edges.map((e) => ({ ...e, points: rerouted.get(e.edge.index) ?? e.points }));
+    drawing = { ...drawing, edges: withLabels(edges, stale, [...drawing.nodes, ...drawing.clusters.map((c) => c.titleBox)]) };
+  }
 
   // ---- the canvas
-  const placedClusters = base.clusters.map((c) => clusters.get(c.cluster.id)!);
   const frame: Frame<NonNullable<FlowchartLayout["legend"]>> =
     options.hold !== undefined
       ? { offset: options.hold.offset, width: options.hold.layout.width, height: options.hold.layout.height, legend: options.hold.layout.legend }
       : frameFor(
-          [...nodes, ...placedClusters, ...edges.flatMap((e) => (e.label !== undefined ? [e.label] : [])), ...(base.bands ?? [])],
-          edges.flatMap((e) => e.points),
+          [...drawing.nodes, ...drawing.clusters, ...drawing.edges.flatMap((e) => (e.label !== undefined ? [e.label] : [])), ...(base.bands ?? [])],
+          drawing.edges.flatMap((e) => e.points),
           base.legend,
         );
   const by = frame.offset;
@@ -615,11 +721,11 @@ export const pinFlowchartLayout = (
     layout: {
       width: frame.width,
       height: frame.height,
-      nodes: nodes.map((n) => moveNode(n, by)),
-      edges: edges.map((e) => moveEdge(e, by)),
-      clusters: placedClusters.map((c) => ({ ...moved(c, by), titleBox: moved(c.titleBox, by) })),
-      ...(base.dividers !== undefined
-        ? { dividers: base.dividers.map((d) => ({ ...d, from: movedPoint(d.from, by), to: movedPoint(d.to, by) })) }
+      nodes: drawing.nodes.map((n) => moveNode(n, by)),
+      edges: drawing.edges.map((e) => moveEdge(e, by)),
+      clusters: drawing.clusters.map((c) => ({ ...moved(c, by), titleBox: moved(c.titleBox, by) })),
+      ...(drawing.dividers !== undefined
+        ? { dividers: drawing.dividers.map((d) => ({ ...d, from: movedPoint(d.from, by), to: movedPoint(d.to, by) })) }
         : {}),
       ...(base.bands !== undefined ? { bands: base.bands.map((b) => ({ ...moved(b, by), titleBox: moved(b.titleBox, by) })) } : {}),
       legend: frame.legend,
@@ -627,6 +733,8 @@ export const pinFlowchartLayout = (
     offset: by,
     pins: applied,
     ignored,
+    groups,
+    ignoredPads,
   };
 };
 
@@ -684,7 +792,7 @@ export const pinErLayout = (
     const spot = clearSpot(e, others, ER_STUB);
     if (spot !== e) delta.set(id, { x: spot.x - e.x, y: spot.y - e.y });
   }
-  if (delta.size === 0 && options.hold === undefined) return { layout: base, offset: NO_OFFSET, pins: applied, ignored };
+  if (delta.size === 0 && options.hold === undefined) return { layout: base, offset: NO_OFFSET, pins: applied, ignored, groups: {}, ignoredPads: [] };
 
   const entities = base.entities.map((e) => moveEntity(e, delta.get(e.entity.id)));
   const entityById = new Map(entities.map((e) => [e.entity.id, e]));
@@ -784,5 +892,7 @@ export const pinErLayout = (
     offset: by,
     pins: applied,
     ignored,
+    groups: {},
+    ignoredPads: [],
   };
 };

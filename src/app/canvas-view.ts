@@ -13,6 +13,7 @@ import {
 } from "../engine/diagrams/sequence/layout.ts";
 import { estimateTextWidth } from "../engine/diagrams/shared/text.ts";
 import { actorTreatment, rgba, type ResolvedTheme } from "../engine/themes.ts";
+import type { PadAnnotation } from "../engine/parser/annotations.ts";
 
 export type CanvasTool = "select" | "hand" | "actor" | "arrow" | "fragment" | "note";
 
@@ -57,6 +58,16 @@ export type ActiveCanvasDrag =
       readonly regroup: boolean;
       readonly dropClusterId: string | undefined;
       /** Dropped, and waiting for the diagram to be drawn again from the new source. */
+      readonly settling: boolean;
+    }
+  | {
+      /** A side or corner of a subgraph or composite state being dragged. */
+      readonly _tag: "GroupResize";
+      readonly groupId: string;
+      readonly handle: BoxResizeHandle;
+      /** How far each side is from where the automatic layout draws it. */
+      readonly pad: PadAnnotation;
+      /** Dropped, and waiting for the diagram to be drawn from the new source. */
       readonly settling: boolean;
     }
   | {

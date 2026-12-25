@@ -85,15 +85,19 @@ import {
   clearCuratedPin,
   clearCuratedPins,
   hasCuratedPins,
+  clearCuratedGroupPad,
+  setCuratedGroupPad,
   setCuratedPin,
 } from "../engine/curated-sync.ts";
 import type { ErLayout } from "../engine/diagrams/er/layout.ts";
 import type { FlowchartLayout } from "../engine/diagrams/flowchart/layout.ts";
+import { SIDES } from "../engine/group-resize.ts";
 import {
   clearSpot,
   pinErLayout,
   pinFlowchartLayout,
   pinnableFlowNodes,
+  type PinnedLayout,
 } from "../engine/pinned-layout.ts";
 import {
   renderSvgToPngBlob,
@@ -143,12 +147,15 @@ import {
  * LIVE RENDER CACHE (holds non-Schema rich AST/layout values keyed by renderRev)
  * ============================================================================ */
 let latestRenderedDiagram: RenderedDiagram | undefined = undefined;
+/** Where the corner of a group was drawn when it was let go of, so it is still there once the diagram is drawn again. */
+let resizeAnchor: { readonly x: number; readonly y: number } | undefined = undefined;
 
 /* ============================================================================
  * TLDRAW-STYLE VIEWPORT & DIRECT-DRAG GESTURE MOUNT
  * Supports:
  * - Dragging selected arrow endpoint handles to reconnect to any actor (mouse + touch)
  * - Dragging a Flowchart node, State or ER entity to a new place, where it is pinned (mouse + touch)
+ * - Dragging a side or corner of a subgraph or composite state to resize it (mouse + touch)
  * - Dragging actor cards horizontally to reorder columns (mouse + touch)
  * - Dragging selected messages vertically to reorder steps (mouse + touch)
  * - Two-finger touch pinch-to-zoom (focal-point locked) + simultaneous two-finger pan
@@ -219,6 +226,16 @@ type StageGestureEvent =
       readonly startY: number;
     }
   | {
+      readonly _tag: "DragMove";
+      readonly kind: "group-resize";
+      readonly groupId: string;
+      readonly handle: BoxResizeHandle;
+      readonly svgX: number;
+      readonly svgY: number;
+      readonly startX: number;
+      readonly startY: number;
+    }
+  | {
       readonly _tag: "NotePlace";
       readonly actorId: string | undefined;
       readonly svgX: number;
@@ -233,6 +250,13 @@ type DragCandidate =
   | { readonly kind: "curated-endpoint"; readonly edgeIndex: number; readonly end: "from" | "to" }
   | { readonly kind: "curated-node"; readonly nodeId: string; readonly startX: number; readonly startY: number }
   | { readonly kind: "box-resize"; readonly boxIndex: number; readonly handle: BoxResizeHandle }
+  | {
+      readonly kind: "group-resize";
+      readonly groupId: string;
+      readonly handle: BoxResizeHandle;
+      readonly startX: number;
+      readonly startY: number;
+    }
   | { readonly kind: "actor"; readonly actorId: string }
   | { readonly kind: "message"; readonly messageIndex: number }
   | { readonly kind: "note"; readonly noteIndex: number };
@@ -241,7 +265,8 @@ type DragCandidate =
 const isHandleCandidate = (candidate: DragCandidate | undefined): boolean =>
   candidate?.kind === "endpoint" ||
   candidate?.kind === "curated-endpoint" ||
-  candidate?.kind === "box-resize";
+  candidate?.kind === "box-resize" ||
+  candidate?.kind === "group-resize";
 
 const readCuratedEndpoint = (node: Element): DragCandidate | undefined => {
   const end = node.getAttribute("data-curated-endpoint");
@@ -261,11 +286,20 @@ const VALID_RESIZE_HANDLES: ReadonlySet<string> = new Set([
   "w",
 ]);
 
+const readGroupHandle = (node: Element, stageEl: HTMLElement, clientX: number, clientY: number): DragCandidate | undefined => {
+  const groupId = node.getAttribute("data-resize-group");
+  const handle = node.getAttribute("data-group-handle");
+  const pt = clientToSvg(stageEl, clientX, clientY);
+  if (groupId === null || handle === null || !VALID_RESIZE_HANDLES.has(handle) || pt === undefined) return undefined;
+  return { kind: "group-resize", groupId, handle: handle as BoxResizeHandle, startX: pt.x, startY: pt.y };
+};
+
 const detectNearestHandleCandidate = (
   stageEl: HTMLElement,
   clientX: number,
   clientY: number,
   maxRadiusPx: number,
+  target: EventTarget | null,
 ): DragCandidate | undefined => {
   let best: DragCandidate | undefined = undefined;
   let bestDist = maxRadiusPx;
@@ -325,6 +359,20 @@ const detectNearestHandleCandidate = (
     }
   }
 
+  // A group is full of nodes to tap, so one of its handles has to be pressed, not just come near to.
+  const onNode = target instanceof Element && target.closest("[data-curated-node], [data-curated-edge]") !== null;
+  bestDist = Math.min(bestDist, onNode ? 12 : 24);
+  for (const node of stageEl.querySelectorAll("[data-group-handle]")) {
+    const rect = (node.querySelector(".ia-resize-shape") ?? node).getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) continue;
+    const dist = Math.hypot(clientX - (rect.left + rect.width / 2), clientY - (rect.top + rect.height / 2));
+    if (dist > bestDist) continue;
+    const candidate = readGroupHandle(node, stageEl, clientX, clientY);
+    if (candidate === undefined) continue;
+    bestDist = dist;
+    best = candidate;
+  }
+
   return best;
 };
 
@@ -347,6 +395,11 @@ const detectDragCandidate = (
     ) {
       return { kind: "box-resize", boxIndex: boxIdx, handle: handle as BoxResizeHandle };
     }
+  }
+  const groupHandleEl = target.closest("[data-group-handle]");
+  if (groupHandleEl !== null) {
+    const candidate = readGroupHandle(groupHandleEl, stageEl, clientX, clientY);
+    if (candidate !== undefined) return candidate;
   }
   const curatedEndpointEl = target.closest("[data-curated-endpoint]");
   if (curatedEndpointEl !== null) {
@@ -489,6 +542,17 @@ const CanvasViewportGestures = Mount.makeStream(
                   startX: candidate.startX,
                   startY: candidate.startY,
                 });
+              } else if (candidate.kind === "group-resize") {
+                Queue.offerUnsafe(queue, {
+                  _tag: "DragMove",
+                  kind: "group-resize",
+                  groupId: candidate.groupId,
+                  handle: candidate.handle,
+                  svgX: pt.x,
+                  svgY: pt.y,
+                  startX: candidate.startX,
+                  startY: candidate.startY,
+                });
               } else if (candidate.kind === "actor") {
                 Queue.offerUnsafe(queue, {
                   _tag: "DragMove",
@@ -604,7 +668,7 @@ const CanvasViewportGestures = Mount.makeStream(
                 const tools = getToolState();
                 // Screen-space 34px grab radius ensures handles are effortless to grab at any zoom
                 touchDragCandidate = tools.select
-                  ? (detectNearestHandleCandidate(el, t0.clientX, t0.clientY, 34) ??
+                  ? (detectNearestHandleCandidate(el, t0.clientX, t0.clientY, 34, target) ??
                     detectDragCandidate(target, el, t0.clientX, t0.clientY))
                   : undefined;
                 touchDragLocked = isHandleCandidate(touchDragCandidate);
@@ -749,7 +813,7 @@ const CanvasViewportGestures = Mount.makeStream(
               const tools = getToolState();
               if (leftClick && tools.select && !spaceDown && !tools.hand) {
                 const cand =
-                  detectNearestHandleCandidate(el, ev.clientX, ev.clientY, 14) ??
+                  detectNearestHandleCandidate(el, ev.clientX, ev.clientY, 14, ev.target) ??
                   detectDragCandidate(ev.target, el, ev.clientX, ev.clientY);
                 if (cand !== undefined) {
                   mouseDragCandidate = cand;
@@ -1003,6 +1067,18 @@ const ActiveDragSchema = Schema.Union([
     settling: Schema.Boolean,
   }),
   Schema.Struct({
+    _tag: Schema.Literal("GroupResize"),
+    groupId: Schema.String,
+    handle: Schema.Literals(["nw", "n", "ne", "e", "se", "s", "sw", "w"]),
+    pad: Schema.Struct({
+      top: Schema.Number,
+      right: Schema.Number,
+      bottom: Schema.Number,
+      left: Schema.Number,
+    }),
+    settling: Schema.Boolean,
+  }),
+  Schema.Struct({
     _tag: Schema.Literal("CuratedEndpoint"),
     edgeIndex: Schema.Number,
     end: Schema.Literals(["from", "to"]),
@@ -1231,7 +1307,16 @@ const Message = UiSchema.TaggedEnum({
     startX: Schema.Number,
     startY: Schema.Number,
   },
+  DragGroupResizeMoved: {
+    groupId: Schema.String,
+    handle: Schema.Literals(["nw", "n", "ne", "e", "se", "s", "sw", "w"]),
+    svgX: Schema.Number,
+    svgY: Schema.Number,
+    startX: Schema.Number,
+    startY: Schema.Number,
+  },
   DragEnded: {},
+  FitSelectedGroup: {},
   RelayoutDiagram: {},
   UnpinSelected: {},
   TriggerExport: { kind: ExportKindSchema },
@@ -1547,9 +1632,18 @@ const previewFlowDrag = (rendered: RenderedFlowchartResult, drag: CuratedNodeDra
     model,
     rendered.pinned.base,
     { ...rendered.pinned.pins, [drag.nodeId]: { x: drag.x, y: drag.y } },
-    { hold: { offset: rendered.pinned.offset, layout: rendered.layout }, floating: drag.nodeId },
+    { hold: { offset: rendered.pinned.offset, layout: rendered.layout }, floating: drag.nodeId, pads: rendered.pinned.pads },
   ).layout;
 };
+
+type GroupResizeDrag = Extract<ActiveCanvasDrag, { readonly _tag: "GroupResize" }>;
+
+/** The diagram as it is drawn while a group is resized: the same canvas, with what the group reaches moved out of its way. */
+const previewGroupResize = (rendered: RenderedFlowchartResult, drag: GroupResizeDrag): PinnedLayout<FlowchartLayout> =>
+  pinFlowchartLayout(rendered.model, rendered.pinned.base, rendered.pinned.pins, {
+    hold: { offset: rendered.pinned.offset, layout: rendered.layout },
+    pads: { ...rendered.pinned.pads, [drag.groupId]: drag.pad },
+  });
 
 const previewErDrag = (rendered: RenderedErResult, drag: CuratedNodeDrag): ErLayout => {
   if (!rendered.model.entities.some((e) => e.id === drag.nodeId)) return rendered.layout;
@@ -2077,8 +2171,27 @@ export const ArcDiagramApp = Html.component({
                   (dropped.canvasY - $.model.renderedHeight / 2 - (droppedBox.y + droppedBox.height / 2 - payload.height / 2)),
             }
           : {};
+      // So does a group that was just resized.
+      const resized =
+        $.model.activeDrag._tag === "GroupResize" && $.model.activeDrag.settling
+          ? $.model.activeDrag
+          : undefined;
+      const resizedTo = resized === undefined ? undefined : resizeAnchor;
+      const resizedBox =
+        resizedTo !== undefined && payload.ok && latestRenderedDiagram?.kind === "flowchart"
+          ? latestRenderedDiagram.layout.clusters.find((c) => c.cluster.id === resized?.groupId)
+          : undefined;
+      const groupKeptStill =
+        resizedTo !== undefined && resizedBox !== undefined
+          ? {
+              panX: $.model.panX + $.model.zoom * (resizedTo.x - $.model.renderedWidth / 2 - (resizedBox.x - payload.width / 2)),
+              panY: $.model.panY + $.model.zoom * (resizedTo.y - $.model.renderedHeight / 2 - (resizedBox.y - payload.height / 2)),
+            }
+          : {};
       return $.evolve({
         ...keptStill,
+        ...groupKeptStill,
+        ...(resized !== undefined ? { activeDrag: { _tag: "None" as const } } : {}),
         ...(dropped !== undefined ? { activeDrag: { _tag: "None" as const } } : {}),
         renderRev: $.model.renderRev + 1,
         renderedKind: payload.renderedKind,
@@ -3206,6 +3319,43 @@ export const ArcDiagramApp = Html.component({
       });
     },
 
+    DragGroupResizeMoved: ($, { groupId, handle, svgX, svgY, startX, startY }) => {
+      const rendered = latestRenderedDiagram;
+      const size = rendered?.kind === "flowchart" ? rendered.pinned.groups[groupId] : undefined;
+      if (size === undefined) return $.model;
+      if ($.model.activeDrag._tag === "GroupResize" && $.model.activeDrag.settling) return $.model;
+      const dx = Math.round(svgX - startX);
+      const dy = Math.round(svgY - startY);
+      const { pad, least } = size;
+      return $.evolve({
+        activeDrag: {
+          _tag: "GroupResize",
+          groupId,
+          handle,
+          pad: {
+            top: handle.includes("n") ? Math.max(least.top, pad.top - dy) : pad.top,
+            right: handle.includes("e") ? Math.max(least.right, pad.right + dx) : pad.right,
+            bottom: handle.includes("s") ? Math.max(least.bottom, pad.bottom + dy) : pad.bottom,
+            left: handle.includes("w") ? Math.max(least.left, pad.left - dx) : pad.left,
+          },
+          settling: false,
+        },
+      });
+    },
+
+    FitSelectedGroup: ($) => {
+      const sel = $.model.selection;
+      if (sel._tag !== "FlowCluster") return $.model;
+      const nextSource = clearCuratedGroupPad($.model.source, sel.clusterId);
+      if (nextSource === $.model.source) return $.model;
+      const nextModel: Model = {
+        ...$.model,
+        ...pushSourceChange($.model, nextSource),
+        syncedLine: getSyncedLineForSelection(nextSource, sel),
+      };
+      return $.set(nextModel).run(issueRender(nextModel, nextSource));
+    },
+
     RelayoutDiagram: ($) => {
       const nextSource = clearCuratedPins($.model.source);
       if (nextSource === $.model.source) return $.model;
@@ -3285,6 +3435,30 @@ export const ArcDiagramApp = Html.component({
             alignYId: undefined,
             settling: true,
           },
+          selection,
+          syncedLine: getSyncedLineForSelection(nextSource, selection),
+          labelDraft: getDraftForSelection(nextSource, selection),
+        };
+        return $.set(nextModel).run(issueRender(nextModel, nextSource));
+      }
+
+      if (drag._tag === "GroupResize") {
+        if (drag.settling) return $.model;
+        const rendered = latestRenderedDiagram;
+        const before = rendered?.kind === "flowchart" ? rendered.pinned.groups[drag.groupId] : undefined;
+        const changed = before !== undefined && SIDES.some((side) => before.pad[side] !== drag.pad[side]);
+        if (rendered?.kind !== "flowchart" || !changed) return $.evolve({ activeDrag: { _tag: "None" } });
+        const preview = previewGroupResize(rendered, drag);
+        // What is written is how far the sides got, which is less than the pointer went if a pinned node is in the way.
+        const pad = preview.groups[drag.groupId]?.pad ?? drag.pad;
+        const nextSource = setCuratedGroupPad($.model.source, drag.groupId, pad);
+        if (nextSource === $.model.source) return $.evolve({ activeDrag: { _tag: "None" } });
+        resizeAnchor = preview.layout.clusters.find((c) => c.cluster.id === drag.groupId);
+        const selection: CanvasSelection = { _tag: "FlowCluster", clusterId: drag.groupId };
+        const nextModel: Model = {
+          ...$.model,
+          ...pushSourceChange($.model, nextSource),
+          activeDrag: { ...drag, pad, settling: true },
           selection,
           syncedLine: getSyncedLineForSelection(nextSource, selection),
           labelDraft: getDraftForSelection(nextSource, selection),
@@ -3578,10 +3752,15 @@ export const ArcDiagramApp = Html.component({
       }
       const nodeDrag = model.activeDrag._tag === "CuratedNode" ? (model.activeDrag as CuratedNodeDrag) : undefined;
       if (rendered.kind === "flowchart") {
+        const groupDrag = model.activeDrag._tag === "GroupResize" ? (model.activeDrag as GroupResizeDrag) : undefined;
         return renderInteractiveFlowchartCanvas(
           h,
           rendered.model,
-          nodeDrag !== undefined ? previewFlowDrag(rendered, nodeDrag) : rendered.layout,
+          nodeDrag !== undefined
+            ? previewFlowDrag(rendered, nodeDrag)
+            : groupDrag !== undefined
+              ? previewGroupResize(rendered, groupDrag).layout
+              : rendered.layout,
           activeTheme,
           {
             dots: model.dots,
@@ -3591,6 +3770,8 @@ export const ArcDiagramApp = Html.component({
             hoveredNodeId: model.hoveredActorId,
             activeDrag: model.activeDrag as ActiveCanvasDrag,
             movableIds: curatedMovableIds(rendered),
+            resizableIds: new Set(Object.keys(rendered.pinned.groups)),
+            zoom: model.zoom,
             pinnedIds: new Set(Object.keys(rendered.pinned.pins)),
           },
           {
@@ -3659,7 +3840,11 @@ export const ArcDiagramApp = Html.component({
               Message.EditedSource({ value, selectionStart }),
             )
             .on("selectionchange", ({ selectionStart }) =>
-              Message.ChangedCaret({ selectionStart }),
+              // An edit on the canvas changes this text too, which moves the caret to its end. Only
+              // a caret the user has moved says what they are looking at.
+              document.activeElement?.classList.contains("code-textarea") === true
+                ? Message.ChangedCaret({ selectionStart })
+                : undefined,
             ),
         ),
       );
@@ -3700,7 +3885,7 @@ export const ArcDiagramApp = Html.component({
       model.renderedKind !== "fallback" && model.renderedKind !== "sequence" && hasCuratedPins(model.source)
         ? h.button
             .class("icon-btn")
-            .attr("title", "Re-layout: clear every pinned position")
+            .attr("title", "Re-layout: clear every pinned position and group size")
             .attr("aria-label", "Re-layout")
             .on("click", Message.RelayoutDiagram())
             .children(Icons.AutoLayoutIcon(h), withLabel ? "Re-layout" : undefined)
@@ -4032,6 +4217,14 @@ export const ArcDiagramApp = Html.component({
         return h.div.class("floating-pill sub-pill").children(
           h.span.class("type-badge").children(fModel.kind === "state" ? "COMPOSITE" : "GROUP"),
           renderDraftInput(fModel.kind === "state" ? "Composite state name" : "Group title"),
+          latestRenderedDiagram.pinned.pads[sel.clusterId] !== undefined
+            ? h.button
+                .class("icon-btn")
+                .attr("title", "Fit to contents")
+                .attr("aria-label", "Fit to contents")
+                .on("click", Message.FitSelectedGroup())
+                .children(Icons.ShrinkIcon(h))
+            : undefined,
           fModel.kind === "flowchart" ? renderDeleteButton("Ungroup (keeps the nodes)") : undefined,
         );
       }
@@ -4557,6 +4750,7 @@ export const ArcDiagramApp = Html.component({
                         if (ev.kind === "endpoint") return Message.DragEndpointMoved(ev);
                         if (ev.kind === "curated-endpoint") return Message.DragCuratedEndpointMoved(ev);
                         if (ev.kind === "curated-node") return Message.DragCuratedNodeMoved(ev);
+                        if (ev.kind === "group-resize") return Message.DragGroupResizeMoved(ev);
                         if (ev.kind === "box-resize") return Message.DragBoxResizeMoved(ev);
                         if (ev.kind === "actor") return Message.DragActorMoved(ev);
                         if (ev.kind === "note") return Message.DragNoteMoved(ev);
@@ -4739,7 +4933,8 @@ export const ArcDiagramApp = Html.component({
               if (ev.kind === "endpoint") return Message.DragEndpointMoved(ev);
                         if (ev.kind === "curated-endpoint") return Message.DragCuratedEndpointMoved(ev);
                         if (ev.kind === "curated-node") return Message.DragCuratedNodeMoved(ev);
-              if (ev.kind === "box-resize") return Message.DragBoxResizeMoved(ev);
+              if (ev.kind === "group-resize") return Message.DragGroupResizeMoved(ev);
+                        if (ev.kind === "box-resize") return Message.DragBoxResizeMoved(ev);
               if (ev.kind === "actor") return Message.DragActorMoved(ev);
               if (ev.kind === "note") return Message.DragNoteMoved(ev);
               return Message.DragMessageMoved(ev);

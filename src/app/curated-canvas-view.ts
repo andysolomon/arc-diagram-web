@@ -12,7 +12,7 @@ import type {
 import type { FlowchartModel } from "../engine/diagrams/flowchart/model.ts";
 import { renderFlowchartSvgView } from "../engine/diagrams/flowchart/view.ts";
 import { rgba, type ResolvedTheme } from "../engine/themes.ts";
-import type { ActiveCanvasDrag, CanvasSelection, CanvasTool } from "./canvas-view.ts";
+import type { ActiveCanvasDrag, BoxResizeHandle, CanvasSelection, CanvasTool } from "./canvas-view.ts";
 
 export interface FlowchartCanvasCallbacks<Msg> {
   readonly onSelectNode: (nodeId: string) => Msg;
@@ -222,13 +222,75 @@ const renderFlowNodeHit = <Msg>(
     );
 };
 
-/** A subgraph or composite state is picked up by its title, the one part of it nothing else is drawn on. */
+/**
+ * The handles on the corners and sides of the selected subgraph or composite state. They keep about
+ * the same size on screen at any zoom, and a side too short for three of them has only its corners.
+ */
+const renderGroupHandles = <Msg>(
+  h: Html.H<Msg>,
+  theme: ResolvedTheme,
+  pc: PositionedFlowCluster,
+  zoom: number,
+  active: BoxResizeHandle | undefined,
+) => {
+  const t = theme.tokens;
+  const k = Math.min(3, Math.max(1, 0.9 / zoom));
+  const box = { x: pc.x - 3, y: pc.y - 3, width: pc.width + 6, height: pc.height + 6 };
+  const handle = (dir: BoxResizeHandle, x: number, y: number) => {
+    const corner = dir.length === 2;
+    const w = (corner ? 10 : dir === "n" || dir === "s" ? 24 : 7) * k;
+    const ht = (corner ? 10 : dir === "n" || dir === "s" ? 7 : 24) * k;
+    const reach = 7 * k;
+    return h.g
+      .class(`ia-resize-handle ia-resize-${dir}`)
+      .attrs({ "data-resize-group": pc.cluster.id, "data-group-handle": dir })
+      .children(
+        h.rect.attrs({
+          x: String(x - w / 2 - reach),
+          y: String(y - ht / 2 - reach),
+          width: String(w + 2 * reach),
+          height: String(ht + 2 * reach),
+          fill: "transparent",
+        }),
+        h.rect.class("ia-resize-shape").attrs({
+          x: String(x - w / 2),
+          y: String(y - ht / 2),
+          width: String(w),
+          height: String(ht),
+          rx: String((corner ? 2.5 : 3.5) * k),
+          fill: t.paper,
+          stroke: active === dir ? t.accent : t.link,
+          "stroke-width": String(1.8 * k),
+        }),
+      );
+  };
+  const { x, y } = box;
+  const right = x + box.width;
+  const foot = y + box.height;
+  const cx = x + box.width / 2;
+  const cy = y + box.height / 2;
+  const wide = box.width >= 84 * k;
+  const tall = box.height >= 84 * k;
+  return h.g.children(
+    wide ? handle("n", cx, y) : undefined,
+    wide ? handle("s", cx, foot) : undefined,
+    tall ? handle("e", right, cy) : undefined,
+    tall ? handle("w", x, cy) : undefined,
+    handle("nw", x, y),
+    handle("ne", right, y),
+    handle("se", right, foot),
+    handle("sw", x, foot),
+  );
+};
+
+/** A subgraph or composite state is picked up by its title, or with the Select tool by any empty part of it. */
 const renderFlowClusterHit = <Msg>(
   h: Html.H<Msg>,
   pc: PositionedFlowCluster,
   theme: ResolvedTheme,
   selected: boolean,
   dropTarget: boolean,
+  tool: CanvasTool,
   cb: FlowchartCanvasCallbacks<Msg>,
 ) =>
   h.g
@@ -249,6 +311,16 @@ const renderFlowClusterHit = <Msg>(
             "stroke-width": "1.8",
             "stroke-dasharray": dropTarget ? "5 3" : undefined,
             "pointer-events": "none",
+          })
+        : undefined,
+      tool === "select"
+        ? h.rect.attrs({
+            x: String(pc.x),
+            y: String(pc.y),
+            width: String(pc.width),
+            height: String(pc.height),
+            rx: "10",
+            fill: "transparent",
           })
         : undefined,
       h.rect.attrs({
@@ -344,11 +416,20 @@ export const renderInteractiveFlowchartCanvas = <Msg>(
     readonly movableIds: ReadonlySet<string>;
     /** The nodes that have been. */
     readonly pinnedIds: ReadonlySet<string>;
+    /** The subgraphs and composite states that can be resized. */
+    readonly resizableIds: ReadonlySet<string>;
+    readonly zoom: number;
   },
   cb: FlowchartCanvasCallbacks<Msg>,
 ) => {
   const t = theme.tokens;
   const nodeDrag = options.activeDrag._tag === "CuratedNode" ? options.activeDrag : undefined;
+  const groupDrag = options.activeDrag._tag === "GroupResize" ? options.activeDrag : undefined;
+  const sel = options.selection;
+  const openGroup =
+    options.tool === "select" && sel._tag === "FlowCluster" && options.resizableIds.has(sel.clusterId)
+      ? layout.clusters.find((c) => c.cluster.id === sel.clusterId)
+      : undefined;
   const fromNode =
     options.connectFromNodeId !== undefined
       ? layout.nodes.find((n) => n.node.id === options.connectFromNodeId)
@@ -377,7 +458,7 @@ export const renderInteractiveFlowchartCanvas = <Msg>(
           layout.nodes.find((n) => n.node.id === selectedEdge.edge.from),
         );
 
-  return h.div.class("curated-svg-host", nodeDrag !== undefined && "is-moving").children(
+  return h.div.class("curated-svg-host", (nodeDrag !== undefined || groupDrag !== undefined) && "is-moving").children(
     renderFlowchartSvgView(h, {
       model,
       layout,
@@ -411,6 +492,7 @@ export const renderInteractiveFlowchartCanvas = <Msg>(
             theme,
             options.selection._tag === "FlowCluster" && options.selection.clusterId === pc.cluster.id,
             nodeDrag !== undefined && !nodeDrag.settling && nodeDrag.regroup && nodeDrag.dropClusterId === pc.cluster.id,
+            options.tool,
             cb,
           ),
         ),
@@ -445,6 +527,8 @@ export const renderInteractiveFlowchartCanvas = <Msg>(
         ),
 
         renderDragGuides(h, theme, nodeDrag, layout.nodes.map((n) => ({ id: n.node.id, x: n.x, y: n.y, width: n.width, height: n.height }))),
+
+        openGroup !== undefined ? renderGroupHandles(h, theme, openGroup, options.zoom, groupDrag?.handle) : undefined,
 
         selectedEdge !== undefined && selectedEdgeEnds !== undefined
           ? renderEndpointHandles(h, theme, selectedEdge.edge.index, selectedEdgeEnds, options.activeDrag)

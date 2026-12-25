@@ -1,5 +1,6 @@
 import type { ErModel, ErRelationship } from "./diagrams/er/model.ts";
 import type { FlowEdge, FlowchartModel } from "./diagrams/flowchart/model.ts";
+import type { PadAnnotation } from "./parser/annotations.ts";
 import type { ActorRole } from "./themes.ts";
 
 export type FlowEdgeStyleOp = "-->" | "-.->" | "==>" | "---" | "<-->";
@@ -136,9 +137,40 @@ const PIN_LINE_RE = /^\s*%%\s*@arc\s+pos\s+(\S+)(?:\s|$)/i;
 /** A coordinate as it is written in a pin: at most two decimals, and no trailing zeros. */
 const pinNumber = (value: number): string => String(Math.round(value * 100) / 100);
 
-/** Whether the source pins any node or entity. */
-export const hasCuratedPins = (source: string): boolean =>
-  source.split(/\r?\n/).some((line) => PIN_LINE_RE.test(line));
+const PAD_LINE_RE = /^\s*%%\s*@arc\s+pad\s+(\S+)(?:\s|$)/i;
+
+const isHandLayoutLine = (line: string): boolean => PIN_LINE_RE.test(line) || PAD_LINE_RE.test(line);
+
+/** Whether the source places any node or entity by hand, or resizes any group. */
+export const hasCuratedPins = (source: string): boolean => source.split(/\r?\n/).some(isHandLayoutLine);
+
+/** Removes the size a subgraph or composite state was given, so it fits its contents again. */
+export const clearCuratedGroupPad = (source: string, id: string): string => {
+  const lines = source.split(/\r?\n/);
+  const kept = lines.filter((line) => PAD_LINE_RE.exec(line)?.[1] !== id);
+  return kept.length === lines.length ? source : kept.join("\n");
+};
+
+/**
+ * Resizes a subgraph or composite state: writes `%% @arc pad <id> <top> <right> <bottom> <left>`,
+ * how far each side is from where the automatic layout draws it, or changes the line it already
+ * has. Four zeros is the automatic size, which needs no line.
+ */
+export const setCuratedGroupPad = (source: string, id: string, pad: PadAnnotation): string => {
+  const sides = [pad.top, pad.right, pad.bottom, pad.left];
+  if (!/^\S+$/.test(id) || !sides.every(Number.isFinite)) return source;
+  const text = sides.map(pinNumber);
+  if (text.every((n) => Number(n) === 0)) return clearCuratedGroupPad(source, id);
+  const lines = source.split(/\r?\n/);
+  const at = lines.findIndex((line) => PAD_LINE_RE.exec(line)?.[1] === id);
+  if (at < 0) {
+    lines.splice(findArcAnnotationInsertIndex(lines), 0, `  %% @arc pad ${id} ${text.join(" ")}`);
+    return lines.join("\n");
+  }
+  const indent = /^(\s*)/.exec(lines[at] ?? "")?.[1] ?? "  ";
+  lines[at] = `${indent}%% @arc pad ${id} ${text.join(" ")}`;
+  return lines.filter((line, i) => i <= at || PAD_LINE_RE.exec(line)?.[1] !== id).join("\n");
+};
 
 /**
  * Pins a node or entity: writes `%% @arc pos <id> <x> <y>`, the centre it is drawn at, or moves
@@ -167,10 +199,10 @@ export const clearCuratedPin = (source: string, id: string): string => {
   return kept.length === lines.length ? source : kept.join("\n");
 };
 
-/** Removes every pin, so the whole diagram is laid out automatically again. */
+/** Removes every pin and every group size, so the whole diagram is laid out automatically again. */
 export const clearCuratedPins = (source: string): string => {
   const lines = source.split(/\r?\n/);
-  const kept = lines.filter((line) => !PIN_LINE_RE.test(line));
+  const kept = lines.filter((line) => !isHandLayoutLine(line));
   return kept.length === lines.length ? source : kept.join("\n");
 };
 
@@ -1510,7 +1542,7 @@ export const unwrapCuratedFlowCluster = (
     }
     out.push(raw);
   });
-  return out.join("\n");
+  return clearCuratedGroupPad(out.join("\n"), clusterId);
 };
 
 /**
