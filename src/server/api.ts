@@ -129,6 +129,9 @@ const pageFor = async (services: Services, url: URL, link: LinkRow | null): Prom
     // The address is the only key to a link, so it isn't told to other sites or to search engines.
     "referrer-policy": "no-referrer",
     "x-robots-tag": "noindex",
+    // These pages draw what a stranger wrote. Only the app's own scripts may run here, whatever is in a diagram.
+    // A review can't be framed either, so another site can't trick anyone into answering it.
+    "content-security-policy": `script-src 'self'; object-src 'none'; base-uri 'none'${url.pathname.startsWith("/r/") ? "; frame-ancestors 'none'" : ""}`,
   });
   if (link !== null) {
     const body = Schema.decodeUnknownSync(LinkBodySchema)(JSON.parse(link.body));

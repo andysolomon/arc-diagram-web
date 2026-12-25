@@ -227,6 +227,22 @@ test("a new diagram, and one with no curated drawing, can be reviewed too", asyn
   expect((await pie.answer())?.source).toContain('"Cats" : 1');
 });
 
+test("only the app's own scripts run on a shared page and a review", async ({ page, request }) => {
+  const blocked: Array<string> = [];
+  page.on("console", (m) => m.text().includes("Content Security Policy") && blocked.push(m.text()));
+  const review = await askForReview(request, TODAY, PROPOSED);
+  const made = await request.post("/api/links", { data: { title: "T", description: "", source: TODAY, theme: "arc", mode: "dark" } });
+  for (const url of [review.url, ((await made.json()) as { url: string }).url]) {
+    await page.goto(url);
+    await expect(page.locator(".stage-svg")).toBeVisible();
+    expect(blocked).toEqual([]);
+    await page.evaluate(() => document.body.insertAdjacentHTML("beforeend", '<img src="data:," onerror="window.ran = true">'));
+    await expect.poll(() => blocked.length).toBeGreaterThan(0);
+    expect(await page.evaluate(() => "ran" in window)).toBe(false);
+    blocked.length = 0;
+  }
+});
+
 test("links and reviews that don't exist say so", async ({ page }) => {
   await page.goto("/d/doesnotexist");
   await expect(page.getByRole("alert")).toContainText("There is no diagram here");
