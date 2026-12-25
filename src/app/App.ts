@@ -3591,7 +3591,13 @@ export const ArcDiagramApp = Html.component({
                         transform: `translate(${model.panX}px, ${model.panY}px) scale(${model.zoom})`,
                         "--canvas-zoom": String(model.zoom),
                       })
-                      .children(h.div.class("canvas-frame").children(renderDiagramContent())),
+                      .children(
+                        h.div
+                          .class("canvas-frame")
+                          // Counts finished renders, so a test can tell when a new diagram has replaced the old one.
+                          .attr("data-render-rev", String(model.renderRev))
+                          .children(renderDiagramContent()),
+                      ),
 
                     h.div.class("floating-pill mobile-canvas-zoom").children(
                       h.button
@@ -3758,7 +3764,12 @@ export const ArcDiagramApp = Html.component({
               transform: `translate(${model.panX}px, ${model.panY}px) scale(${model.zoom})`,
               "--canvas-zoom": String(model.zoom),
             })
-            .children(h.div.class("canvas-frame").children(renderDiagramContent())),
+            .children(
+              h.div
+                .class("canvas-frame")
+                .attr("data-render-rev", String(model.renderRev))
+                .children(renderDiagramContent()),
+            ),
         ),
 
       // Left Mermaid Floating Sheet OR Minimized Top-Left Pill

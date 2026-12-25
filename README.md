@@ -21,6 +21,10 @@ Interactive Focus Canvas Mermaid diagram editor built with TypeScript, Effect TS
 npm install
 npm run dev        # local Vite dev server on http://127.0.0.1:5173
 npm run check      # typecheck + unit tests + Vite production build
+npm run test:e2e   # Playwright browser tests at phone and desktop sizes (builds and serves the app itself)
 npm run cf:dev     # preview built SPA on local Cloudflare Worker (Alchemy)
 npm run cf:deploy  # deploy SPA Worker to Cloudflare via Alchemy
 ```
+
+The browser tests need Chromium once: `npx playwright install chromium`. To run them against a deployed site
+instead of a local build, set `E2E_BASE_URL`, for example `E2E_BASE_URL=https://example.workers.dev npm run test:e2e`.
