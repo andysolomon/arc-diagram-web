@@ -1385,9 +1385,9 @@ body,
     max-height: min(70dvh, calc(var(--visual-height, 100dvh) - 20px));
   }
 
-  /* Below the zoom control, which sits right under the header. */
+  /* Below the zoom control, which sits right under the header and the views. */
   .toast-pill {
-    top: calc(env(safe-area-inset-top, 0px) + 118px);
+    top: calc(env(safe-area-inset-top, 0px) + 172px);
   }
 
   .example-search {

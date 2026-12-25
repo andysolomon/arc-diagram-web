@@ -5,9 +5,9 @@ export const FlowDirectionSchema = Schema.Literals(["TB", "BT", "LR", "RL"]);
 export type FlowDirection = typeof FlowDirectionSchema.Type;
 
 /**
- * The node shapes the curated renderer draws. Every other Mermaid shape falls back. The last
- * four are only in state diagrams, which share this model, the layout and the exports: the
- * initial and final markers, a fork or join bar, and a note.
+ * The node shapes the curated renderer draws. Every other Mermaid shape falls back. State and
+ * class diagrams share this model, the layout and the exports. Only they have the last five:
+ * the initial and final markers, a fork or join bar, a note, and a class's card.
  */
 export const FlowShapeSchema = Schema.Literals([
   "rect",
@@ -23,16 +23,40 @@ export const FlowShapeSchema = Schema.Literals([
   "end",
   "bar",
   "note",
+  "card",
 ]);
 export type FlowShape = typeof FlowShapeSchema.Type;
 
-/** What an edge ends in: Mermaid's arrowhead, its `o` circle, its `x` cross, or a bare line. */
-export const FlowHeadSchema = Schema.Literals(["arrow", "circle", "cross", "none"]);
+/**
+ * What an edge ends in: Mermaid's arrowhead, its `o` circle, its `x` cross, or a bare line. A
+ * class diagram has its own: an open arrowhead, the hollow triangle of "is a", and the diamond
+ * of "is part of", hollow when the part can outlive the whole.
+ */
+export const FlowHeadSchema = Schema.Literals(["arrow", "circle", "cross", "open", "triangle", "diamond", "diamondHollow", "none"]);
 export type FlowHead = typeof FlowHeadSchema.Type;
 
 /** `invisible` (`~~~`) edges shape the layout and are never drawn. */
 export const FlowStrokeSchema = Schema.Literals(["normal", "dotted", "thick", "invisible"]);
 export type FlowStroke = typeof FlowStrokeSchema.Type;
+
+/** One attribute or method of a class. */
+export interface FlowMember {
+  readonly visibility?: "+" | "-" | "#" | "~" | undefined;
+  /** The name, and a method's `(parameters)`. */
+  readonly name: string;
+  /** An attribute's type, or what a method returns. */
+  readonly type?: string | undefined;
+  readonly isStatic: boolean;
+  readonly isAbstract: boolean;
+}
+
+/** The rows under a class's name. A section with no rows is not drawn. */
+export interface FlowCard {
+  readonly attributes: ReadonlyArray<FlowMember>;
+  readonly methods: ReadonlyArray<FlowMember>;
+  /** The name is in italics, as an abstract class's or an interface's is. */
+  readonly isAbstract: boolean;
+}
 
 export interface FlowNode {
   readonly id: string;
@@ -62,6 +86,8 @@ export interface FlowNode {
    * the flow never leaves the band again from an `outcome`.
    */
   readonly stage?: "side" | "outcome" | undefined;
+  /** A class's members. Only a `card` has them. */
+  readonly card?: FlowCard | undefined;
 }
 
 export interface FlowEdge {
@@ -78,6 +104,9 @@ export interface FlowEdge {
   readonly focal: boolean;
   /** Set on the line from a state to its note: the side of the state the note was asked for on. */
   readonly note?: "left" | "right" | undefined;
+  /** How many there are at each end of a class's relation, such as `1` and `0..*`. */
+  readonly startLabel?: string | undefined;
+  readonly endLabel?: string | undefined;
 }
 
 export interface FlowCluster {
@@ -107,8 +136,8 @@ export interface FlowBand {
 }
 
 export interface FlowchartModel {
-  /** What the source is. A state diagram's subgraphs are its composite states. */
-  readonly kind: "flowchart" | "state";
+  /** What the source is. A state diagram's subgraphs are its composite states, a class diagram's its namespaces. */
+  readonly kind: "flowchart" | "state" | "class";
   readonly title: string;
   readonly eyebrow: string;
   readonly description: string;

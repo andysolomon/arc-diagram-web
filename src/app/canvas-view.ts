@@ -13,7 +13,7 @@ import {
 } from "../engine/diagrams/sequence/layout.ts";
 import { estimateTextWidth } from "../engine/diagrams/shared/text.ts";
 import { actorTreatment, rgba, type ResolvedTheme } from "../engine/themes.ts";
-import type { PadAnnotation } from "../engine/parser/annotations.ts";
+import type { PadAnnotation } from "../engine/positions.ts";
 
 export type CanvasTool = "select" | "hand" | "actor" | "arrow" | "fragment" | "note";
 

@@ -16,23 +16,6 @@ export interface BoxBoundsOverride {
   readonly height?: number | undefined;
 }
 
-/** Where the user put a node or entity by hand: its centre, in the frame of the automatic layout. */
-export interface PinAnnotation {
-  readonly x: number;
-  readonly y: number;
-}
-
-/**
- * How far the user has moved each side of a subgraph or composite state out from where the
- * automatic layout draws it. Negative on a side that was moved in, after its members were moved.
- */
-export interface PadAnnotation {
-  readonly top: number;
-  readonly right: number;
-  readonly bottom: number;
-  readonly left: number;
-}
-
 export interface ArcAnnotations {
   readonly title?: string | undefined;
   readonly eyebrow?: string | undefined;
@@ -54,10 +37,6 @@ export interface ArcAnnotations {
   readonly bands: ReadonlyArray<BandAnnotation>;
   /** The `band` comments that aren't written that way, to warn about. */
   readonly unreadBands: ReadonlyArray<string>;
-  /** Flowchart, State and ER `%% @arc pos <id> <x> <y>` pinned positions, by node or entity id. */
-  readonly pins: Readonly<Record<string, PinAnnotation>>;
-  /** Flowchart and State `%% @arc pad <id> <top> <right> <bottom> <left>` resized groups, by subgraph or composite id. */
-  readonly pads: Readonly<Record<string, PadAnnotation>>;
 }
 
 export interface BandAnnotation {
@@ -164,8 +143,6 @@ export const extractArcAnnotations = (source: string): ArcAnnotations => {
   const focalEdges: Array<FocalEdgeAnnotation> = [];
   const bands: Array<BandAnnotation> = [];
   const unreadBands: Array<string> = [];
-  const pins: Record<string, PinAnnotation> = {};
-  const pads: Record<string, PadAnnotation> = {};
 
   for (const rawLine of source.split(/\r?\n/)) {
     const match = /^\s*%%\s*@arc\s+(.+)$/i.exec(rawLine);
@@ -179,19 +156,6 @@ export const extractArcAnnotations = (source: string): ArcAnnotations => {
       const states = [...new Set(parseIdList(list ?? ""))];
       if (title === "" || states.length === 0) unreadBands.push(body);
       else bands.push({ side: side!.toLowerCase() === "above" ? "above" : "below", title, states });
-      continue;
-    }
-
-    const posMatch = /^pos\s+(\S+)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s*$/i.exec(body);
-    if (posMatch !== null) {
-      pins[posMatch[1]!] = { x: Number(posMatch[2]), y: Number(posMatch[3]) };
-      continue;
-    }
-
-    const padMatch = /^pad\s+(\S+)((?:\s+-?\d+(?:\.\d+)?){4})\s*$/i.exec(body);
-    if (padMatch !== null) {
-      const [top, right, bottom, left] = padMatch[2]!.trim().split(/\s+/).map(Number);
-      pads[padMatch[1]!] = { top: top!, right: right!, bottom: bottom!, left: left! };
       continue;
     }
 
@@ -318,7 +282,5 @@ export const extractArcAnnotations = (source: string): ArcAnnotations => {
     focalEdges,
     bands,
     unreadBands,
-    pins,
-    pads,
   };
 };

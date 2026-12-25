@@ -22,7 +22,8 @@ export type ColorMode = typeof ColorModeSchema.Type;
 export const ModeOptionSchema = Schema.Literals(["light", "dark", "auto", "both"]);
 export type ModeOption = typeof ModeOptionSchema.Type;
 
-export const FontSourceSchema = Schema.Literals(["system", "web"]);
+/** Where the fonts come from: inside the file, the reader's own machine, or Google Fonts (HTML only). */
+export const FontSourceSchema = Schema.Literals(["embed", "system", "web"]);
 export type FontSource = typeof FontSourceSchema.Type;
 
 export const ACTOR_ROLES = [
@@ -71,7 +72,7 @@ export interface FontStacks {
   readonly serif: string;
   readonly mono: string;
   readonly webStylesheetUrl: string | undefined;
-  /** Always false in the browser build (fonts are loaded via stylesheet or system stacks). */
+  /** Whether SVG and HTML files carry the bundled fonts. */
   readonly embedded: boolean;
 }
 
@@ -100,7 +101,7 @@ export const resolveFonts = (fontSource: FontSource): FontStacks => ({
   serif: "'Newsreader', ui-serif, Georgia, 'Liberation Serif', 'Times New Roman', serif",
   mono: "'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace",
   webStylesheetUrl: fontSource === "web" ? GOOGLE_FONTS_URL : undefined,
-  embedded: false,
+  embedded: fontSource === "embed",
 });
 
 export const THEMES: Readonly<Record<ThemeName, ThemeDefinition>> = {
@@ -313,6 +314,7 @@ export const THEMES: Readonly<Record<ThemeName, ThemeDefinition>> = {
 
 export const THEME_NAMES: ReadonlyArray<ThemeName> = Object.keys(THEMES) as ReadonlyArray<ThemeName>;
 
+/** The theme for a name already known to be one. Fonts default to the reader's own. */
 export const resolveThemeSync = (
   themeName: ThemeName,
   mode?: ColorMode,
@@ -333,10 +335,9 @@ export const resolveThemeSync = (
 export const resolveTheme = (
   themeName: string,
   mode?: ColorMode,
-  fontSource: FontSource = "system",
+  fontSource: FontSource = "embed",
 ): Effect.Effect<ResolvedTheme, ThemeNotFoundError> => {
-  const found = (THEMES as Readonly<Record<string, ThemeDefinition | undefined>>)[themeName];
-  if (found === undefined) {
+  if (!Object.hasOwn(THEMES, themeName)) {
     return Effect.fail(
       new ThemeNotFoundError({
         theme: themeName,
@@ -344,22 +345,11 @@ export const resolveTheme = (
       }),
     );
   }
-  const effectiveMode: ColorMode = mode ?? found.defaultMode;
-  return Effect.succeed({
-    name: found.name,
-    label: found.label,
-    description: found.description,
-    mode: effectiveMode,
-    tokens: effectiveMode === "dark" ? found.dark : found.light,
-    fonts: resolveFonts(fontSource),
-  });
+  return Effect.succeed(resolveThemeSync(themeName as ThemeName, mode, fontSource));
 };
 
 export const rgba = (rgb: readonly [number, number, number], alpha: number): string =>
   `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${alpha})`;
-
-/** Opacity of the muted tint behind a flowchart's start and end shapes. */
-export const TERMINAL_TINT = 0.08;
 
 /**
  * A flowchart's start and end shapes (stadium, circle) when they have no role of their own: a
@@ -408,13 +398,15 @@ export const entityTreatment = (theme: ResolvedTheme, look: ActorRole | "join"):
   const accented = look === "focal" || look === "security";
   return {
     fill: look === "focal" || look === "backend" || look === "security" ? t.backendFill : t.paper,
-    header:
-      look === "focal" ? t.accentTint : rgba(accented ? t.accentRgb : t.inkRgb, ENTITY_HEADER_TINT),
+    header: look === "focal" ? t.accentTint : rgba(accented ? t.accentRgb : t.inkRgb, ENTITY_HEADER_TINT),
     stroke: look === "join" || look === "backend" ? t.muted : role!.stroke,
     strokeDasharray: look === "join" ? "4,3" : role!.strokeDasharray,
     tag: accented ? t.accent : t.muted,
   };
 };
+
+/** Opacity of the muted tint behind a flowchart's start and end shapes. */
+export const TERMINAL_TINT = 0.08;
 
 export const actorTreatment = (theme: ResolvedTheme, role: ActorRole): NodeTreatment => {
   const t = theme.tokens;

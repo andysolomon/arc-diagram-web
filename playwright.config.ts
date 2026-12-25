@@ -16,8 +16,8 @@ export default defineConfig({
   ...(remoteBaseUrl === undefined
     ? {
         webServer: {
-          command: "npm run build && npm run preview",
-          env: { PREVIEW_PORT: String(port) },
+          // The real Worker code, so links and reviews can be made
+          command: `npm run build && node scripts/local-server.ts --port ${port}`,
           url: `http://127.0.0.1:${port}`,
           reuseExistingServer: false,
         },

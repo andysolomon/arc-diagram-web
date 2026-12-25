@@ -13,7 +13,7 @@ import {
 import type { FlowchartModel } from "./diagrams/flowchart/model.ts";
 import { estimateTextWidth, round4, snap4 } from "./diagrams/shared/text.ts";
 import { growGroup, NO_PAD, SIDES, type Drawing } from "./group-resize.ts";
-import type { PadAnnotation, PinAnnotation } from "./parser/annotations.ts";
+import type { PadAnnotation, PinAnnotation } from "./positions.ts";
 
 /**
  * Pinned positions, applied after the automatic layout.

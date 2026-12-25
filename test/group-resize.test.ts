@@ -11,7 +11,7 @@ import {
 } from "../src/engine/curated-sync.ts";
 import type { Point, Rect } from "../src/engine/diagrams/flowchart/layout.ts";
 import { SIDES, type Side } from "../src/engine/group-resize.ts";
-import { extractArcAnnotations } from "../src/engine/parser/annotations.ts";
+import { readPositions } from "../src/engine/positions.ts";
 import { renderLiveDiagram } from "../src/engine/pipeline.ts";
 import { DIAGRAM_EXAMPLES } from "../src/examples/catalog.ts";
 
@@ -96,12 +96,12 @@ test("resize: the annotation is read, changed in place and cleared", () => {
   const source = example("state-deployment");
   const one = setCuratedGroupPad(source, "Fulfil", { top: 0, right: 40.128, bottom: 24, left: -8 });
   assert.match(one, /^ {2}%% @arc pad Fulfil 0 40\.13 24 -8$/m);
-  assert.deepEqual(extractArcAnnotations(one).pads, { Fulfil: { top: 0, right: 40.13, bottom: 24, left: -8 } });
+  assert.deepEqual(readPositions(one).pads, { Fulfil: { top: 0, right: 40.13, bottom: 24, left: -8 } });
   assert.equal(hasCuratedPins(one), true, "Re-layout is offered for a resized group");
 
   const two = setCuratedGroupPad(one, "Fulfil", { ...ZERO, left: 60 });
   assert.equal(two.split("\n").length, one.split("\n").length);
-  assert.deepEqual(extractArcAnnotations(two).pads["Fulfil"], { ...ZERO, left: 60 });
+  assert.deepEqual(readPositions(two).pads["Fulfil"], { ...ZERO, left: 60 });
 
   assert.equal(setCuratedGroupPad(two, "Fulfil", ZERO), source, "the automatic size needs no line");
   assert.equal(clearCuratedGroupPad(two, "Fulfil"), source);

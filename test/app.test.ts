@@ -98,6 +98,9 @@ test("all catalog examples parse and render cleanly in arc dark mode", async () 
       assert.equal(rendered.kind, "er", `${ex.id} should use curated ER renderer`);
       assert.equal(rendered.engine, "curated-er");
       assert.deepEqual(rendered.warnings, [], `${ex.id} should have zero warnings`);
+    } else if (ex.typeLabel === "Class") {
+      assert.equal(rendered.engine, "curated-class", `${ex.id} should use curated class renderer`);
+      assert.deepEqual(rendered.warnings, [], `${ex.id} should have zero warnings`);
     } else {
       assert.equal(rendered.kind, "fallback", `${ex.id} should use mermaid fallback renderer`);
       assert.equal(rendered.engine, "mermaid-fallback");

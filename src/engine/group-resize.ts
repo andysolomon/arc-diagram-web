@@ -6,7 +6,7 @@ import type {
   Rect,
   RegionDivider,
 } from "./diagrams/flowchart/layout.ts";
-import type { PadAnnotation } from "./parser/annotations.ts";
+import type { PadAnnotation } from "./positions.ts";
 
 /**
  * Making a subgraph or composite state larger than its contents need.

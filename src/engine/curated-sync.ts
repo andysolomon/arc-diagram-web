@@ -1,6 +1,6 @@
 import type { ErModel, ErRelationship } from "./diagrams/er/model.ts";
 import type { FlowEdge, FlowchartModel } from "./diagrams/flowchart/model.ts";
-import type { PadAnnotation } from "./parser/annotations.ts";
+import type { PadAnnotation } from "./positions.ts";
 import type { ActorRole } from "./themes.ts";
 
 export type FlowEdgeStyleOp = "-->" | "-.->" | "==>" | "---" | "<-->";

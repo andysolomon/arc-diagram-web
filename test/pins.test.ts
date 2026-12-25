@@ -15,7 +15,7 @@ import { buildErMxFile } from "../src/engine/diagrams/er/drawio.ts";
 import { buildFlowchartMxFile } from "../src/engine/diagrams/flowchart/drawio.ts";
 import { insideShape, type Point, type PositionedFlowNode, type Rect } from "../src/engine/diagrams/flowchart/layout.ts";
 import { roundedPath } from "../src/engine/diagrams/flowchart/view.ts";
-import { extractArcAnnotations } from "../src/engine/parser/annotations.ts";
+import { readPositions } from "../src/engine/positions.ts";
 import { clearSpot, pinFlowchartLayout } from "../src/engine/pinned-layout.ts";
 import { buildExportArtifacts, renderLiveDiagram } from "../src/engine/pipeline.ts";
 import { DIAGRAM_EXAMPLES } from "../src/examples/catalog.ts";
@@ -107,21 +107,21 @@ test("pins: the annotation is read, moved in place and cleared", () => {
   const one = setCuratedPin(source, "Done", 880.126, 330);
   assert.match(one, /^ {2}%% @arc pos Done 880\.13 330$/m);
   assert.equal(hasCuratedPins(one), true);
-  assert.deepEqual(extractArcAnnotations(one).pins, { Done: { x: 880.13, y: 330 } });
+  assert.deepEqual(readPositions(one).pins, { Done: { x: 880.13, y: 330 } });
   // It goes with the other annotations, above the first line of the diagram itself.
   const lines = one.split("\n");
   assert.ok(lines.findIndex((l) => l.includes("@arc pos")) < lines.findIndex((l) => l.includes("API([")));
 
   const two = setCuratedPin(one, "DLQ", -12, 40.5);
-  assert.deepEqual(extractArcAnnotations(two).pins, { Done: { x: 880.13, y: 330 }, DLQ: { x: -12, y: 40.5 } });
+  assert.deepEqual(readPositions(two).pins, { Done: { x: 880.13, y: 330 }, DLQ: { x: -12, y: 40.5 } });
 
   // Moving a pin rewrites its line and adds none.
   const movedPin = setCuratedPin(two, "Done", 100, 200);
   assert.equal(movedPin.split("\n").length, two.split("\n").length);
-  assert.deepEqual(extractArcAnnotations(movedPin).pins["Done"], { x: 100, y: 200 });
+  assert.deepEqual(readPositions(movedPin).pins["Done"], { x: 100, y: 200 });
   assert.equal(setCuratedPin(movedPin, "Done", 100, 200), movedPin, "the same place again changes nothing");
 
-  assert.deepEqual(extractArcAnnotations(clearCuratedPin(movedPin, "Done")).pins, { DLQ: { x: -12, y: 40.5 } });
+  assert.deepEqual(readPositions(clearCuratedPin(movedPin, "Done")).pins, { DLQ: { x: -12, y: 40.5 } });
   assert.equal(clearCuratedPin(movedPin, "Missing"), movedPin);
   assert.equal(clearCuratedPins(movedPin), source, "clearing every pin gives the source back as it was");
   assert.equal(clearCuratedPins(source), source);
