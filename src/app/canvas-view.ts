@@ -99,17 +99,24 @@ export interface SequenceCanvasCallbacks<Msg> {
 export const MountFallbackSvg = Mount.make(
   "MountFallbackSvg",
   { args: { svg: Schema.String } },
-  (host: HTMLElement, _args, changes) =>
-    Stream.runForEach(changes, ({ svg }) =>
+  (host: HTMLElement, _args, changes) => {
+    let inserted: Element | undefined;
+    return Stream.runForEach(changes, ({ svg }) =>
       Effect.sync(() => {
         const parser = new DOMParser();
         const doc = parser.parseFromString(svg, "image/svg+xml");
         const svgEl = doc.documentElement;
         if (svgEl.tagName.toLowerCase() === "svg") {
-          host.replaceChildren(document.importNode(svgEl, true));
+          inserted = document.importNode(svgEl, true);
+          host.replaceChildren(inserted);
         }
       }),
-    ).pipe(Effect.as(Component.noop)),
+    ).pipe(
+      // The renderer can reuse this host for a curated diagram, which would otherwise keep our SVG above its own.
+      Effect.ensuring(Effect.sync(() => inserted?.remove())),
+      Effect.as(Component.noop),
+    );
+  },
 );
 
 const blendedFragmentSurface = (theme: ResolvedTheme): string => {
