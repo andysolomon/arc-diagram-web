@@ -57,6 +57,7 @@ import {
   type FlowEditableShape,
   getErFieldText,
   insertCuratedErRelationship,
+  moveCuratedFlowNodeToCluster,
   renameCuratedErEntity,
   renameCuratedFlowCluster,
   setCuratedErCardinality,
@@ -64,7 +65,6 @@ import {
   setCuratedErIdentifying,
   setCuratedFlowNodeShape,
   unwrapCuratedFlowCluster,
-  wrapCuratedFlowNodeInCluster,
   findErLineForEntity,
   findErLineForRelationship,
   findFlowLineForEdge,
@@ -1092,7 +1092,7 @@ const Message = UiSchema.TaggedEnum({
   PlaceErEntity: {},
   AddErField: {},
   SetSelectedFlowNodeShape: { shape: FlowShapeEditSchema },
-  GroupSelectedFlowNode: {},
+  MoveSelectedFlowNodeToGroup: { target: Schema.optional(Schema.String) },
   SetSelectedErCardinality: {
     end: Schema.Literals(["from", "to"]),
     cardinality: ErCardinalitySchema,
@@ -2232,22 +2232,29 @@ export const ArcDiagramApp = Html.component({
       return $.set(nextModel).run(issueRender(nextModel, nextSource));
     },
 
-    GroupSelectedFlowNode: ($) => {
-      if ($.model.selection._tag !== "FlowNode" || latestRenderedDiagram?.kind !== "flowchart") {
-        return $.model;
-      }
-      const res = wrapCuratedFlowNodeInCluster(
+    MoveSelectedFlowNodeToGroup: ($, { target }) => {
+      const sel = $.model.selection;
+      if (sel._tag !== "FlowNode" || latestRenderedDiagram?.kind !== "flowchart") return $.model;
+      const res = moveCuratedFlowNodeToCluster(
         $.model.source,
         latestRenderedDiagram.model,
-        $.model.selection.nodeId,
+        sel.nodeId,
+        target,
       );
-      if (res === undefined) return $.model;
+      if (res === undefined) {
+        // The node is named on a line this cannot move, such as a chain `A --> B --> C`.
+        return $.evolve({ toast: "Edit this one in the Mermaid source" }).run(
+          ToastTimerCommand.make(),
+        );
+      }
+      // A new group is selected so it can be named straight away; otherwise the node stays selected.
+      const created = target === "new" && res.clusterId !== undefined;
       const nextModel: Model = {
         ...$.model,
         ...pushSourceChange($.model, res.source),
-        selection: { _tag: "FlowCluster", clusterId: res.clusterId },
-        syncedLine: res.line,
-        labelDraft: "Group",
+        selection: created ? { _tag: "FlowCluster", clusterId: res.clusterId } : sel,
+        syncedLine: created ? res.line : findFlowLineForNode(res.source, sel.nodeId, "flowchart"),
+        labelDraft: created ? "Group" : $.model.labelDraft,
       };
       return $.set(nextModel).run(issueRender(nextModel, res.source));
     },
@@ -3601,12 +3608,26 @@ export const ArcDiagramApp = Html.component({
                 .on("click", Message.ToggleSelectedCuratedFocal())
                 .children(Icons.SparklesIcon(h))
             : undefined,
-          !isSpecial && fModel.kind === "flowchart" && node.cluster === undefined
-            ? h.button
-                .class("icon-btn")
-                .attr("title", "Put this node in a new group")
-                .on("click", Message.GroupSelectedFlowNode())
-                .children(Icons.BracketsIcon(h), "Group")
+          !isSpecial && fModel.kind === "flowchart"
+            ? h.select
+                .class("role-select")
+                .attr("aria-label", "Group")
+                .value(node.cluster ?? "")
+                .on("change", ({ value }) =>
+                  Message.MoveSelectedFlowNodeToGroup({
+                    target: value === "" ? undefined : value,
+                  }),
+                )
+                .children(
+                  h.option.attr("value", "").selected(node.cluster === undefined).children("No group"),
+                  ...fModel.clusters.map((c) =>
+                    h.option
+                      .attr("value", c.id)
+                      .selected(c.id === node.cluster)
+                      .children(c.title.length > 0 ? c.title : c.id),
+                  ),
+                  h.option.attr("value", "new").children("New group…"),
+                )
             : undefined,
           renderDeleteButton(
             node.shape === "note"

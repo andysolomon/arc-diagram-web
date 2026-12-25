@@ -12,6 +12,7 @@ import {
   findFlowLineForCluster,
   getErFieldText,
   insertCuratedErRelationship,
+  moveCuratedFlowNodeToCluster,
   renameCuratedErEntity,
   renameCuratedFlowCluster,
   renameCuratedFlowNode,
@@ -20,7 +21,6 @@ import {
   setCuratedErIdentifying,
   setCuratedFlowNodeShape,
   unwrapCuratedFlowCluster,
-  wrapCuratedFlowNodeInCluster,
 } from "../src/engine/curated-sync.ts";
 import { renderLiveDiagram } from "../src/engine/pipeline.ts";
 import { DIAGRAM_EXAMPLES } from "../src/examples/catalog.ts";
@@ -179,6 +179,11 @@ test("edit: a subgraph can be renamed, removed and created", async () => {
   const r1 = await renderFlow(renamed, "flowchart");
   assert.deepEqual([r1.model.clusters[0]?.id, r1.model.clusters[0]?.title], [cluster.id, "Ingest core"]);
 
+  // Committing the title it already has leaves the header exactly as it was written.
+  const quoted = source.replace("subgraph core [Core service]", 'subgraph core["Core service"]');
+  const rq = await renderFlow(quoted, "flowchart");
+  assert.equal(renameCuratedFlowCluster(quoted, rq.model, "core", "Core service"), quoted);
+
   const unwrapped = unwrapCuratedFlowCluster(source, r0.model, cluster.id);
   assert.doesNotMatch(unwrapped, /subgraph|^\s*end\s*$/m);
   const r2 = await renderFlow(unwrapped, "flowchart");
@@ -186,16 +191,75 @@ test("edit: a subgraph can be renamed, removed and created", async () => {
   assert.deepEqual(ids(r2.model.nodes), ids(r0.model.nodes));
   assert.equal(r2.model.edges.length, r0.model.edges.length);
 
-  const wrapped = wrapCuratedFlowNodeInCluster(source, r0.model, "Done");
-  assert.ok(wrapped !== undefined);
+  const wrapped = moveCuratedFlowNodeToCluster(source, r0.model, "Done", "new");
+  assert.ok(wrapped?.clusterId !== undefined);
   const r3 = await renderFlow(wrapped.source, "flowchart");
   assert.equal(r3.model.clusters.length, 2);
   assert.equal(r3.model.nodes.find((n) => n.id === "Done")?.cluster, wrapped.clusterId);
   assert.equal(r3.model.nodes.find((n) => n.id === "Done")?.label, "Indexed");
   assert.equal(findFlowLineForCluster(wrapped.source, r3.model, wrapped.clusterId), wrapped.line);
+});
 
-  // A node that is already in a subgraph is not wrapped again.
-  assert.equal(wrapCuratedFlowNodeInCluster(source, r0.model, "Validate"), undefined);
+test("edit: a node can be moved into, between and out of subgraphs", async () => {
+  const source = example("flowchart-ingest");
+  const r0 = await renderFlow(source, "flowchart");
+  const clusterOf = (r: typeof r0, id: string) => r.model.nodes.find((n) => n.id === id)?.cluster;
+  const shapeOf = (r: typeof r0, id: string) => r.model.nodes.find((n) => n.id === id)?.shape;
+  const edges = (r: typeof r0) => r.model.edges.map((e) => `${e.from}>${e.to}:${e.label ?? ""}:${e.stroke}`).sort();
+  assert.deepEqual(
+    ["Q", "Validate", "Store", "DLQ", "API", "Done", "Alert"].map((id) => clusterOf(r0, id)),
+    ["core", "core", "core", "core", undefined, undefined, undefined],
+  );
+
+  // In: API joins the group and nothing else moves.
+  const into = moveCuratedFlowNodeToCluster(source, r0.model, "API", "core");
+  assert.ok(into !== undefined);
+  const r1 = await renderFlow(into.source, "flowchart");
+  assert.equal(clusterOf(r1, "API"), "core");
+  assert.equal(clusterOf(r1, "Done"), undefined);
+  assert.deepEqual(edges(r1), edges(r0));
+  assert.deepEqual(ids(r1.model.nodes), ids(r0.model.nodes));
+
+  // Out: Store leaves, and Validate (named only on edges with Store, DLQ and Q) stays in.
+  const out = moveCuratedFlowNodeToCluster(source, r0.model, "Store", undefined);
+  assert.ok(out !== undefined);
+  const r2 = await renderFlow(out.source, "flowchart");
+  assert.equal(clusterOf(r2, "Store"), undefined);
+  assert.deepEqual(
+    ["Q", "Validate", "DLQ"].map((id) => clusterOf(r2, id)),
+    ["core", "core", "core"],
+  );
+  assert.equal(shapeOf(r2, "Store"), "cylinder");
+  assert.deepEqual(edges(r2), edges(r0));
+  assert.equal(r2.model.edges.find((e) => e.from === "Validate" && e.to === "Store")?.focal, true);
+
+  // Out, for a node every other edge in the group hangs off: its neighbours all stay behind.
+  const hub = moveCuratedFlowNodeToCluster(source, r0.model, "Validate", undefined);
+  assert.ok(hub !== undefined);
+  const r3 = await renderFlow(hub.source, "flowchart");
+  assert.equal(clusterOf(r3, "Validate"), undefined);
+  assert.deepEqual(
+    ["Q", "Store", "DLQ"].map((id) => clusterOf(r3, id)),
+    ["core", "core", "core"],
+  );
+  assert.equal(shapeOf(r3, "Validate"), "diamond");
+  assert.equal(shapeOf(r3, "Store"), "cylinder");
+  assert.deepEqual(edges(r3), edges(r0));
+
+  // Between: from one group to another.
+  const grouped = moveCuratedFlowNodeToCluster(source, r0.model, "Done", "new")!;
+  const r4 = await renderFlow(grouped.source, "flowchart");
+  const across = moveCuratedFlowNodeToCluster(grouped.source, r4.model, "DLQ", grouped.clusterId);
+  assert.ok(across !== undefined);
+  const r5 = await renderFlow(across.source, "flowchart");
+  assert.equal(clusterOf(r5, "DLQ"), grouped.clusterId);
+  assert.equal(clusterOf(r5, "Validate"), "core");
+  assert.deepEqual(edges(r5), edges(r0));
+
+  // Moving to where it already is, or to a group that does not exist, does nothing.
+  assert.equal(moveCuratedFlowNodeToCluster(source, r0.model, "Store", "core"), undefined);
+  assert.equal(moveCuratedFlowNodeToCluster(source, r0.model, "API", undefined), undefined);
+  assert.equal(moveCuratedFlowNodeToCluster(source, r0.model, "API", "nope"), undefined);
 });
 
 test("edit: a composite state can be renamed", async () => {
@@ -237,6 +301,7 @@ test("edit: ER entities can be added, renamed and deleted", async () => {
   // A name that is already taken, or empty, changes nothing.
   assert.equal(renameCuratedErEntity(source, r0.model, "PLAN", "USER").source, source);
   assert.equal(renameCuratedErEntity(source, r0.model, "PLAN", "  ").source, source);
+  assert.equal(renameCuratedErEntity(source, r0.model, "PLAN", "PLAN").source, source);
 
   const deleted = deleteCuratedErEntity(source, r0.model, "SUBSCRIPTION");
   assert.doesNotMatch(deleted, /SUBSCRIPTION/);
@@ -348,6 +413,7 @@ test("edit: ER fields can be added, edited and deleted", async () => {
   const edited = r.model.entities.find((e) => e.id === "ORDER")!.fields[added.fieldIndex]!;
   assert.deepEqual([edited.type, edited.name, [...edited.keys]], ["timestamp", "shipped_at", ["UK"]]);
   assert.equal(setCuratedErFieldText(src, "ORDER", added.fieldIndex, "justone"), src);
+  assert.equal(setCuratedErFieldText(source, "ORDER", 2, getErFieldText(source, "ORDER", 2)), source);
 
   src = deleteCuratedErField(src, "ORDER", 0);
   r = await renderEr(src);

@@ -23,12 +23,22 @@ test("a Flowchart node can change shape, join a new group and be deleted", async
   await expect.poll(() => readSource(page)).toMatch(/DLQ\{\{Dead letters\}\}/);
 
   await pick(page, '[data-curated-node="Done"]');
-  await page.getByRole("button", { name: "Group" }).click();
+  await page.getByLabel("Group", { exact: true }).selectOption("new");
   await expect.poll(() => readSource(page)).toMatch(/^\s*subgraph Group1 \[Group\]\n\s*Done\n\s*end$/m);
   // The new group is selected and can be named straight away.
   await typeInto(page.getByLabel("Group title"), "Search index");
   await expect.poll(() => readSource(page)).toMatch(/^\s*subgraph Group1 \[Search index\]$/m);
   await expect(page.locator('[data-curated-cluster="Group1"]')).toHaveCount(1);
+
+  // A node moves between groups, and out of them, from the same picker.
+  await pick(page, '[data-curated-node="DLQ"]');
+  await expect(page.getByLabel("Group", { exact: true })).toHaveValue("core");
+  await page.getByLabel("Group", { exact: true }).selectOption("Group1");
+  await expect.poll(() => readSource(page)).toMatch(/^\s*subgraph Group1 \[Search index\]\n\s*Done\n\s*DLQ\n\s*end$/m);
+  await expect(page.getByLabel("Group", { exact: true })).toHaveValue("Group1");
+  await page.getByLabel("Group", { exact: true }).selectOption("");
+  await expect.poll(() => readSource(page)).toMatch(/^\s*subgraph Group1 \[Search index\]\n\s*Done\n\s*end$/m);
+  await expect(page.locator('[data-curated-node="DLQ"]')).toHaveCount(1);
 
   await pick(page, '[data-curated-node="Store"]');
   await page.getByRole("button", { name: "Delete node" }).click();

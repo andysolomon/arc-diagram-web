@@ -1415,7 +1415,7 @@ export const renameCuratedFlowCluster = (
   title: string,
 ): string => {
   const clean = title.trim().replaceAll('"', "'");
-  if (clean.length === 0) return source;
+  if (clean.length === 0 || clean === model.clusters.find((c) => c.id === clusterId)?.title) return source;
   const lines = source.split(/\r?\n/);
   const block = findFlowClusterBlock(lines, model, clusterId);
   if (block === undefined) return source;
@@ -1460,21 +1460,118 @@ export const unwrapCuratedFlowCluster = (
   return out.join("\n");
 };
 
-/** Puts a Flowchart node that is in no subgraph into a new one of its own. */
-export const wrapCuratedFlowNodeInCluster = (
+/**
+ * Takes a node out of every subgraph. A node is in a subgraph because a line inside it names the
+ * node, so each such line has to go: a line that only declares the node is lifted out, and an edge
+ * is moved to just after the subgraph, leaving a bare line behind for a neighbour that would
+ * otherwise leave with it. Returns undefined when a line that names the node cannot be moved.
+ */
+const liftFlowNodeOutOfClusters = (
+  lines: ReadonlyArray<string>,
+  model: FlowchartModel,
+  nodeId: string,
+): { readonly lines: Array<string>; readonly declaration: string | undefined } | undefined => {
+  const blocks = model.clusters
+    .map((c) => ({ id: c.id, block: findFlowClusterBlock(lines, model, c.id) }))
+    .filter((b): b is { id: string; block: ClusterBlock } => b.block !== undefined);
+  const inside = (i: number, b: ClusterBlock): boolean => i > b.start && i < b.end;
+  const size = (b: ClusterBlock): number => b.end - b.start;
+  const innermost = (i: number) =>
+    blocks.filter((b) => inside(i, b.block)).sort((x, y) => size(x.block) - size(y.block))[0];
+  const outermost = (i: number) =>
+    blocks.filter((b) => inside(i, b.block)).sort((x, y) => size(y.block) - size(x.block))[0];
+
+  const dropped = new Set<number>();
+  const movedAfter = new Map<number, Array<string>>();
+  const moved: Array<{ readonly at: number; readonly indent: string; readonly otherId: string }> = [];
+  let declaration: string | undefined;
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i] ?? "";
+    const trimmed = raw.trim();
+    const outer = outermost(i);
+    if (outer === undefined || trimmed.startsWith("%%") || !mentionsId(flowStructure(raw), nodeId)) continue;
+    if (isSingleNodeToken(trimmed) && extractFlowTokenId(trimmed) === nodeId) {
+      dropped.add(i);
+      if (trimmed !== nodeId) declaration = trimmed;
+      continue;
+    }
+    const edge = parseSimpleFlowEdgeLine(raw, 0);
+    if (edge === undefined) return undefined;
+    dropped.add(i);
+    const outerIndent = /^(\s*)/.exec(lines[outer.block.start] ?? "")?.[1] ?? "  ";
+    movedAfter.set(outer.block.end, [...(movedAfter.get(outer.block.end) ?? []), `${outerIndent}${trimmed}`]);
+    const otherId = edge.fromId === nodeId ? edge.toId : edge.fromId;
+    if (otherId !== nodeId) moved.push({ at: i, indent: edge.indent, otherId });
+  }
+  if (dropped.size === 0) return { lines: [...lines], declaration: undefined };
+
+  // A neighbour stays in its subgraph only while a line in there still names it.
+  const placeholders = new Map<number, string>();
+  const covered = new Set<string>();
+  for (const m of moved) {
+    const home = innermost(m.at);
+    if (home === undefined || model.nodes.find((n) => n.id === m.otherId)?.cluster !== home.id) continue;
+    const key = `${home.id}\u0000${m.otherId}`;
+    if (covered.has(key)) continue;
+    const stillNamed = lines.some(
+      (l, i) =>
+        inside(i, home.block) &&
+        !dropped.has(i) &&
+        !l.trim().startsWith("%%") &&
+        mentionsId(flowStructure(l), m.otherId),
+    );
+    if (stillNamed) continue;
+    covered.add(key);
+    placeholders.set(m.at, `${m.indent}${m.otherId}`);
+  }
+
+  const out: Array<string> = [];
+  lines.forEach((raw, i) => {
+    if (!dropped.has(i)) out.push(raw);
+    else if (placeholders.has(i)) out.push(placeholders.get(i)!);
+    for (const line of movedAfter.get(i) ?? []) out.push(line);
+  });
+  return { lines: out, declaration };
+};
+
+/**
+ * Moves a Flowchart node into a subgraph, into a new subgraph of its own (`"new"`), or out of every
+ * subgraph (`undefined`). Returns undefined when nothing changes or the node cannot be moved.
+ */
+export const moveCuratedFlowNodeToCluster = (
   source: string,
   model: FlowchartModel,
   nodeId: string,
-): { readonly source: string; readonly clusterId: string; readonly line: number } | undefined => {
+  target: string | undefined,
+): { readonly source: string; readonly clusterId: string | undefined; readonly line: number | undefined } | undefined => {
   if (model.kind !== "flowchart") return undefined;
   const node = model.nodes.find((n) => n.id === nodeId);
-  if (node === undefined || node.cluster !== undefined) return undefined;
-  const existing = new Set([...model.nodes.map((n) => n.id), ...model.clusters.map((c) => c.id)]);
-  const clusterId = findNextId(existing, "Group");
-  const lines = source.split(/\r?\n/);
-  const at = endOfContent(lines);
-  lines.splice(at, 0, `  subgraph ${clusterId} [Group]`, `    ${nodeId}`, "  end");
-  return { source: lines.join("\n"), clusterId, line: at + 1 };
+  if (node === undefined || node.cluster === target) return undefined;
+  if (target !== undefined && target !== "new" && !model.clusters.some((c) => c.id === target)) {
+    return undefined;
+  }
+  const lifted = liftFlowNodeOutOfClusters(source.split(/\r?\n/), model, nodeId);
+  if (lifted === undefined) return undefined;
+  const lines = lifted.lines;
+  const token = lifted.declaration ?? nodeId;
+
+  if (target === undefined) {
+    if (lifted.declaration !== undefined) lines.splice(endOfContent(lines), 0, `  ${token}`);
+    return { source: lines.join("\n"), clusterId: undefined, line: undefined };
+  }
+  if (target === "new") {
+    const existing = new Set([...model.nodes.map((n) => n.id), ...model.clusters.map((c) => c.id)]);
+    const clusterId = findNextId(existing, "Group");
+    const at = endOfContent(lines);
+    lines.splice(at, 0, `  subgraph ${clusterId} [Group]`, `    ${token}`, "  end");
+    return { source: lines.join("\n"), clusterId, line: at + 1 };
+  }
+  const block = findFlowClusterBlock(lines, model, target);
+  if (block === undefined) return undefined;
+  const indent = `${/^(\s*)/.exec(lines[block.start] ?? "")?.[1] ?? "  "}  `;
+  lines.splice(block.end, 0, `${indent}${token}`);
+  return { source: lines.join("\n"), clusterId: target, line: block.start + 1 };
 };
 
 /* ============================================================================
@@ -1557,7 +1654,8 @@ export const renameCuratedErEntity = (
   const unchanged = { source, entityId };
   const entity = model.entities.find((e) => e.id === entityId);
   const typed = newName.trim();
-  if (entity === undefined || typed.length === 0) return unchanged;
+  // Leaving the name as it is drawn is not a rename, whatever the id behind it looks like.
+  if (entity === undefined || typed.length === 0 || typed === entity.label) return unchanged;
   const lines = source.split(/\r?\n/);
 
   const header = erHeaderRe(entityId);
@@ -1811,7 +1909,7 @@ export const setCuratedErFieldText = (
   if (!/^\S+\s+\S+/.test(clean) || /[{}]/.test(clean)) return source;
   const lines = source.split(/\r?\n/);
   const at = erFieldLines(lines, entityId)[fieldIndex];
-  if (at === undefined) return source;
+  if (at === undefined || (lines[at] ?? "").trim() === text.trim()) return source;
   const indent = /^(\s*)/.exec(lines[at] ?? "")?.[1] ?? "    ";
   lines[at] = `${indent}${clean}`;
   return lines.join("\n");
