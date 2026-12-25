@@ -23,6 +23,9 @@ import { normalizeStateModel } from "./diagrams/state/normalize.ts";
 import type { CuratedEngine } from "./engine.ts";
 import type { ArcDiagramError } from "./errors.ts";
 import { buildFallbackMxFile, embedDrawioContent } from "./export/drawio.ts";
+import type { Point } from "./diagrams/flowchart/layout.ts";
+import type { PinAnnotation } from "./parser/annotations.ts";
+import { pinErLayout, pinFlowchartLayout, type PinnedLayout } from "./pinned-layout.ts";
 import { renderDiagramHtml } from "./export/html.ts";
 import { enrichSvgAccessibilityAndSource, renderCuratedSvgString } from "./export/svg.ts";
 import {
@@ -43,6 +46,23 @@ export interface LiveRenderOptions {
   readonly dots: boolean;
   readonly showLegend?: boolean | undefined;
 }
+
+/** What a drag needs to move a node: the automatic layout the pins were applied to, and where it sits on the canvas. */
+export interface PinState<L> {
+  /** The automatic layout as it came, before any pin moved anything. Pins are places in its frame. */
+  readonly base: L;
+  /** Add this to a pinned position to get where it is drawn. */
+  readonly offset: Point;
+  /** The pins in force, by node or entity id. */
+  readonly pins: Readonly<Record<string, PinAnnotation>>;
+}
+
+const pinWarnings = (pinned: PinnedLayout<unknown>): ReadonlyArray<string> =>
+  pinned.ignored.map(({ id, reason }) =>
+    reason === "unknown"
+      ? `ignored the pinned position of "${id}": nothing has that name`
+      : `ignored the pinned position of "${id}": it is always placed automatically`,
+  );
 
 export interface RenderedSequenceResult {
   readonly kind: "sequence";
@@ -69,7 +89,9 @@ export interface RenderedFlowchartResult {
   readonly eyebrow: string;
   readonly theme: ResolvedTheme;
   readonly model: FlowchartModel;
+  /** The layout as drawn, with every pinned node where it was put. */
   readonly layout: FlowchartLayout;
+  readonly pinned: PinState<FlowchartLayout>;
   readonly svg: string;
   readonly width: number;
   readonly height: number;
@@ -85,7 +107,9 @@ export interface RenderedErResult {
   readonly eyebrow: string;
   readonly theme: ResolvedTheme;
   readonly model: ErModel;
+  /** The layout as drawn, with every pinned entity where it was put. */
   readonly layout: ErLayout;
+  readonly pinned: PinState<ErLayout>;
   readonly svg: string;
   readonly width: number;
   readonly height: number;
@@ -196,13 +220,16 @@ export const renderLiveDiagram = (
           const model = yield* normalize(prepared.model, prepared.annotations);
           const warnings = [...model.warnings];
           const layoutOptions = { showLegend };
-          const layout = yield* layoutFlowchart(model, layoutOptions).pipe(
+          const base = yield* layoutFlowchart(model, layoutOptions).pipe(
             Effect.catch((cause) => {
               if (model.bands === undefined) return Effect.fail(cause);
               warnings.push(`drew the diagram without its bands: ${cause.reason}`);
               return layoutFlowchart({ ...model, bands: undefined }, layoutOptions);
             }),
           );
+          const pinned = pinFlowchartLayout(model, base, prepared.annotations.pins);
+          const layout = pinned.layout;
+          warnings.push(...pinWarnings(pinned));
           const view = flowchartCuratedView({
             model,
             layout,
@@ -226,6 +253,7 @@ export const renderLiveDiagram = (
             theme,
             model,
             layout,
+            pinned: { base, offset: pinned.offset, pins: pinned.pins },
             svg,
             width: layout.width,
             height: layout.height,
@@ -248,7 +276,9 @@ export const renderLiveDiagram = (
       const attempt = yield* Effect.result(
         Effect.gen(function* () {
           const model = yield* normalizeErModel(prepared.model, prepared.annotations);
-          const layout = yield* layoutErDiagram(model, { showLegend });
+          const base = yield* layoutErDiagram(model, { showLegend });
+          const pinned = pinErLayout(model, base, prepared.annotations.pins);
+          const layout = pinned.layout;
           const view = erCuratedView({
             model,
             layout,
@@ -272,10 +302,11 @@ export const renderLiveDiagram = (
             theme,
             model,
             layout,
+            pinned: { base, offset: pinned.offset, pins: pinned.pins },
             svg,
             width: layout.width,
             height: layout.height,
-            warnings: [...prepared.warnings, ...model.warnings],
+            warnings: [...prepared.warnings, ...model.warnings, ...pinWarnings(pinned)],
           } satisfies RenderedErResult;
         }),
       );

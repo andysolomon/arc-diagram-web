@@ -127,6 +127,53 @@ export const toggleCuratedFocalNode = (source: string, nodeId: string): string =
   return lines.join("\n");
 };
 
+/* ============================================================================
+ * PINNED POSITIONS (Flowchart, State, ER)
+ * ============================================================================ */
+
+const PIN_LINE_RE = /^\s*%%\s*@arc\s+pos\s+(\S+)(?:\s|$)/i;
+
+/** A coordinate as it is written in a pin: at most two decimals, and no trailing zeros. */
+const pinNumber = (value: number): string => String(Math.round(value * 100) / 100);
+
+/** Whether the source pins any node or entity. */
+export const hasCuratedPins = (source: string): boolean =>
+  source.split(/\r?\n/).some((line) => PIN_LINE_RE.test(line));
+
+/**
+ * Pins a node or entity: writes `%% @arc pos <id> <x> <y>`, the centre it is drawn at, or moves
+ * the pin it already has. An id with a space in it cannot be written and is left alone.
+ */
+export const setCuratedPin = (source: string, id: string, x: number, y: number): string => {
+  if (!/^\S+$/.test(id) || !Number.isFinite(x) || !Number.isFinite(y)) return source;
+  const lines = source.split(/\r?\n/);
+  const at = lines.findIndex((line) => PIN_LINE_RE.exec(line)?.[1] === id);
+  if (at >= 0) {
+    const indent = /^(\s*)/.exec(lines[at] ?? "")?.[1] ?? "  ";
+    const next = `${indent}%% @arc pos ${id} ${pinNumber(x)} ${pinNumber(y)}`;
+    if (next === lines[at]) return source;
+    lines[at] = next;
+    // A second pin for the same id further down would win when the source is read again.
+    return lines.filter((line, i) => i <= at || PIN_LINE_RE.exec(line)?.[1] !== id).join("\n");
+  }
+  lines.splice(findArcAnnotationInsertIndex(lines), 0, `  %% @arc pos ${id} ${pinNumber(x)} ${pinNumber(y)}`);
+  return lines.join("\n");
+};
+
+/** Unpins one node or entity, which goes back to where the automatic layout puts it. */
+export const clearCuratedPin = (source: string, id: string): string => {
+  const lines = source.split(/\r?\n/);
+  const kept = lines.filter((line) => PIN_LINE_RE.exec(line)?.[1] !== id);
+  return kept.length === lines.length ? source : kept.join("\n");
+};
+
+/** Removes every pin, so the whole diagram is laid out automatically again. */
+export const clearCuratedPins = (source: string): string => {
+  const lines = source.split(/\r?\n/);
+  const kept = lines.filter((line) => !PIN_LINE_RE.test(line));
+  return kept.length === lines.length ? source : kept.join("\n");
+};
+
 const edgeMatchesPair = (
   entry: { readonly from: string; readonly to: string },
   from: string,
@@ -970,7 +1017,7 @@ const ARC_EDGE_ENTRY_RE = /^([^\s>]+?)\s*[-.=]+>\s*([^\s>]+)$/;
 
 /** Removes every `%% @arc` reference to a node or entity that no longer exists. */
 const dropIdFromArcAnnotations = (lines: ReadonlyArray<string>, id: string): Array<string> => {
-  const nodeRe = new RegExp(`^\\s*%%\\s*@arc\\s+node\\s+${escapeRegex(id)}(\\s|$)`, "i");
+  const nodeRe = new RegExp(`^\\s*%%\\s*@arc\\s+(?:node|pos)\\s+${escapeRegex(id)}(\\s|$)`, "i");
   const out: Array<string> = [];
   for (const raw of lines) {
     if (nodeRe.test(raw)) continue;
@@ -1009,7 +1056,7 @@ const renameIdInArcAnnotations = (
   id: string,
   nextId: string,
 ): Array<string> => {
-  const nodeRe = new RegExp(`^(\\s*%%\\s*@arc\\s+node\\s+)${escapeRegex(id)}(\\s.*|)$`, "i");
+  const nodeRe = new RegExp(`^(\\s*%%\\s*@arc\\s+(?:node|pos)\\s+)${escapeRegex(id)}(\\s.*|)$`, "i");
   return lines.map((raw) => {
     const node = nodeRe.exec(raw);
     if (node !== null) return `${node[1]}${nextId}${node[2]}`;

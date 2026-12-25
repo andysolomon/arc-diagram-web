@@ -16,6 +16,12 @@ export interface BoxBoundsOverride {
   readonly height?: number | undefined;
 }
 
+/** Where the user put a node or entity by hand: its centre, in the frame of the automatic layout. */
+export interface PinAnnotation {
+  readonly x: number;
+  readonly y: number;
+}
+
 export interface ArcAnnotations {
   readonly title?: string | undefined;
   readonly eyebrow?: string | undefined;
@@ -37,6 +43,8 @@ export interface ArcAnnotations {
   readonly bands: ReadonlyArray<BandAnnotation>;
   /** The `band` comments that aren't written that way, to warn about. */
   readonly unreadBands: ReadonlyArray<string>;
+  /** Flowchart, State and ER `%% @arc pos <id> <x> <y>` pinned positions, by node or entity id. */
+  readonly pins: Readonly<Record<string, PinAnnotation>>;
 }
 
 export interface BandAnnotation {
@@ -143,6 +151,7 @@ export const extractArcAnnotations = (source: string): ArcAnnotations => {
   const focalEdges: Array<FocalEdgeAnnotation> = [];
   const bands: Array<BandAnnotation> = [];
   const unreadBands: Array<string> = [];
+  const pins: Record<string, PinAnnotation> = {};
 
   for (const rawLine of source.split(/\r?\n/)) {
     const match = /^\s*%%\s*@arc\s+(.+)$/i.exec(rawLine);
@@ -156,6 +165,12 @@ export const extractArcAnnotations = (source: string): ArcAnnotations => {
       const states = [...new Set(parseIdList(list ?? ""))];
       if (title === "" || states.length === 0) unreadBands.push(body);
       else bands.push({ side: side!.toLowerCase() === "above" ? "above" : "below", title, states });
+      continue;
+    }
+
+    const posMatch = /^pos\s+(\S+)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s*$/i.exec(body);
+    if (posMatch !== null) {
+      pins[posMatch[1]!] = { x: Number(posMatch[2]), y: Number(posMatch[3]) };
       continue;
     }
 
@@ -282,5 +297,6 @@ export const extractArcAnnotations = (source: string): ArcAnnotations => {
     focalEdges,
     bands,
     unreadBands,
+    pins,
   };
 };
