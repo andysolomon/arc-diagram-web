@@ -243,6 +243,17 @@ test("only the app's own scripts run on a shared page and a review", async ({ pa
   }
 });
 
+test("a shared page starts over when its own script is not there yet", async ({ page, request }) => {
+  const made = await request.post("/api/links", { data: { title: "T", description: "", source: TODAY, theme: "arc", mode: "dark" } });
+  let asked = 0;
+  await page.route(/\/assets\/index-[^/]*\.js$/, (route) =>
+    (asked += 1) <= 2 ? route.fulfill({ status: 200, contentType: "text/html", body: "<!DOCTYPE html>" }) : route.continue(),
+  );
+  await page.goto(((await made.json()) as { url: string }).url);
+  await expect(page.locator(".stage-svg")).toBeVisible({ timeout: 15_000 });
+  expect(asked).toBeGreaterThan(2);
+});
+
 test("links and reviews that don't exist say so", async ({ page }) => {
   await page.goto("/d/doesnotexist");
   await expect(page.getByRole("alert")).toContainText("There is no diagram here");

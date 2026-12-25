@@ -4,6 +4,9 @@ import { expect, isMobileLayout, test } from "./helpers.ts";
 /** The editor itself. Without it there is no app to say anything. */
 const EDITOR_FILE = /\/assets\/App-[^/]*\.js$/;
 
+/** The page's own first files. Without the script nothing of the app runs at all. */
+const FIRST_FILES = { script: /\/assets\/index-[^/]*\.js$/, stylesheet: /\/assets\/index-[^/]*\.css$/ };
+
 /** Tells whether an address is one of Mermaid's files, fetched once the editor is there to read and draw the diagram. */
 const laterFiles = async (page: Page): Promise<(url: URL) => boolean> => {
   const text = async (path: string) => (await page.request.get(path)).text();
@@ -136,4 +139,34 @@ test("when the editor never loads the page says so, and Reload works", async ({ 
   await page.unroute(EDITOR_FILE);
   await page.getByRole("button", { name: "Reload", exact: true }).click();
   await expect(diagram(page)).toBeVisible({ timeout: 15_000 });
+});
+
+for (const [kind, file] of Object.entries(FIRST_FILES)) {
+  test(`when the page's own ${kind} is not there yet, the page waits for it and starts over`, async ({ page }) => {
+    const loads = countLoads(page);
+    let asked = 0;
+    // Just after an update the site can have the new page but not its files for a moment.
+    await page.route(file, (route) => ((asked += 1) <= 3 ? route.fulfill(NOT_A_SCRIPT) : route.continue()));
+    await page.goto("/");
+    await expect.poll(() => loads.count, { timeout: 15_000 }).toBe(2);
+    await expect(diagram(page)).toBeVisible({ timeout: 15_000 });
+    await expect(notice(page)).toHaveCount(0);
+    expect(asked).toBeGreaterThan(3);
+    expect(loads.count).toBe(2);
+  });
+}
+
+test("when the page's own script never comes the page says so, and Reload works", async ({ page }) => {
+  const loads = countLoads(page);
+  await page.route(FIRST_FILES.script, (route) => route.fulfill(NOT_A_SCRIPT));
+  await page.goto("/");
+  await expect(notice(page)).toContainText("The app didn't load", { timeout: 20_000 });
+  expect(loads.count).toBe(1);
+  const box = (await notice(page).boundingBox())!;
+  expect(box.x).toBeGreaterThanOrEqual(0);
+  expect(box.x + box.width).toBeLessThanOrEqual(page.viewportSize()!.width);
+  await page.unroute(FIRST_FILES.script);
+  await page.getByRole("button", { name: "Reload", exact: true }).click();
+  await expect(diagram(page)).toBeVisible({ timeout: 15_000 });
+  await expect(notice(page)).toHaveCount(0);
 });

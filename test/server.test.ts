@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { openDatabase } from "../scripts/local-server.ts";
 import { handle, type Services } from "../src/server/api.ts";
@@ -64,6 +66,15 @@ test("server: a shared diagram is served as data, a page and every picture", asy
   assert.equal(Buffer.from(await png.arrayBuffer()).toString("base64"), PNG);
   assert.equal(await (await call("GET", `/d/${link.id}.txt`)).text(), "A -> B");
   assert.equal(await (await call("GET", `/d/${link.id}.mmd`)).text(), LINK.source);
+});
+
+test("server: the script written into the page itself may run on shared pages, and no other", async () => {
+  const { call, make } = start();
+  const link = await make("/api/links", LINK);
+  const rules = (await call("GET", `/d/${link.id}`)).headers.get("content-security-policy")!;
+  const script = /<script>([^]*?)<\/script>/.exec(readFileSync("index.html", "utf8"))![1]!;
+  const fingerprint = createHash("sha256").update(script).digest("base64");
+  assert.ok(rules.startsWith(`script-src 'self' 'sha256-${fingerprint}';`), `START_SCRIPT in src/server/api.ts should be 'sha256-${fingerprint}'`);
 });
 
 test("server: only whoever made a link can change or delete it", async () => {

@@ -118,6 +118,9 @@ interface LinkRow {
 const findLink = (db: Database, id: string): Promise<LinkRow | null> =>
   db.prepare("SELECT token_hash, body, svg, text, png IS NOT NULL AS has_png, updated_at FROM links WHERE id = ?").bind(id).first<LinkRow>();
 
+/** The one script written into index.html itself, by its fingerprint. test/server.test.ts says what it should be. */
+const START_SCRIPT = "'sha256-7TaJPNhjqEHtdMOlEQzQM+fr+RY1SWkmCrFyS08siHo='";
+
 /** The app's page with a title, a description and a picture for wherever the link is pasted. */
 const pageFor = async (services: Services, url: URL, link: LinkRow | null): Promise<Response> => {
   const page = await services.assets.fetch(new Request(new URL("/", url)));
@@ -131,7 +134,7 @@ const pageFor = async (services: Services, url: URL, link: LinkRow | null): Prom
     "x-robots-tag": "noindex",
     // These pages draw what a stranger wrote. Only the app's own scripts may run here, whatever is in a diagram.
     // A review can't be framed either, so another site can't trick anyone into answering it.
-    "content-security-policy": `script-src 'self'; object-src 'none'; base-uri 'none'${url.pathname.startsWith("/r/") ? "; frame-ancestors 'none'" : ""}`,
+    "content-security-policy": `script-src 'self' ${START_SCRIPT}; object-src 'none'; base-uri 'none'${url.pathname.startsWith("/r/") ? "; frame-ancestors 'none'" : ""}`,
   });
   if (link !== null) {
     const body = Schema.decodeUnknownSync(LinkBodySchema)(JSON.parse(link.body));
