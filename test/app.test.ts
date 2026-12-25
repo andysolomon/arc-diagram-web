@@ -393,6 +393,10 @@ test("fallback behavior handles declined curated diagrams and surfaces warnings 
     buildExportArtifacts(styledFlow, flowFallback, { theme: "arc", mode: "dark", dots: false }),
   );
   assert.ok(fbArtifacts.drawioSvg.includes("arc-fallback-1"));
+  // PNG export draws the SVG at artifacts.width x height, so they must match its padded intrinsic size
+  const fbRoot = /<svg\b[^>]*>/.exec(fbArtifacts.svg)?.[0] ?? "";
+  assert.ok(fbRoot.includes(` width="${fbArtifacts.width}"`), "fallback width should match the SVG");
+  assert.ok(fbRoot.includes(` height="${fbArtifacts.height}"`), "fallback height should match the SVG");
   assert.ok(fbArtifacts.autoSvg.includes("@media (prefers-color-scheme: dark)"));
   assert.ok(fbArtifacts.html.includes("mermaid fallback"));
 

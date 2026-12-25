@@ -114,10 +114,13 @@ export const renderMermaidFallback = (
       // Ensure background paper rect & explicit width/height for standalone SVG and resvg PNG output
       const styledSvg = wrapMermaidFallbackSvg(rendered.svg, theme, width, height);
 
+      // The wrapper pads the viewBox, so report the padded size that PNG and draw.io exports must match
+      const padded = extractDimensionsFromSvg(styledSvg);
+
       return {
         svg: styledSvg,
-        width,
-        height,
+        width: padded.width,
+        height: padded.height,
         diagramType: rendered.diagramType,
         warnings: normalizeWarnings(rendered.warnings),
       };

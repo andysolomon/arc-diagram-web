@@ -962,6 +962,7 @@ const Message = UiSchema.TaggedEnum({
   SetMobilePane: { pane: MobilePaneSchema },
   ChangedMediaMobile: { matches: Schema.Boolean },
   ChangedMediaTablet: { matches: Schema.Boolean },
+  ChangedOrientation: {},
   ChangedSystemDark: { dark: Schema.Boolean },
   SetTheme: { theme: ThemeNameSchema },
   SetPolarity: { polarity: PolaritySchema },
@@ -1234,6 +1235,16 @@ const computeFitZoom = (
   const fit = Math.min(1, availW / Math.max(1, diagramWidth), availH / Math.max(1, diagramHeight));
   return clampZoom(fit);
 };
+
+/** Camera that centers the current diagram and fits it to the viewport. */
+const fitCamera = (
+  model: Model,
+  layout: { readonly isMobile: boolean; readonly isTablet: boolean; readonly sidebarOpen: boolean },
+) => ({
+  zoom: computeFitZoom(model.renderedWidth, model.renderedHeight, layout),
+  panX: 0,
+  panY: 0,
+});
 
 const themeCssVars = (themeName: ThemeName, mode: ColorMode): Record<string, string> => {
   const theme = resolveThemeSync(themeName, mode);
@@ -1666,16 +1677,9 @@ export const ArcDiagramApp = Html.component({
 
     ToggledSidebar: ($) => {
       const nextSidebar = !$.model.sidebarOpen;
-      const nextZoom = computeFitZoom($.model.renderedWidth, $.model.renderedHeight, {
-        isMobile: $.model.isMobile,
-        isTablet: $.model.isTablet,
-        sidebarOpen: nextSidebar,
-      });
       return $.evolve({
         sidebarOpen: nextSidebar,
-        zoom: nextZoom,
-        panX: 0,
-        panY: 0,
+        ...fitCamera($.model, { ...$.model, sidebarOpen: nextSidebar }),
         popover: "none",
       });
     },
@@ -1683,18 +1687,27 @@ export const ArcDiagramApp = Html.component({
     SetMobilePane: ($, { pane }) =>
       $.evolve({ mobilePane: pane, popover: "none", arrowFromActorId: undefined }),
 
-    ChangedMediaMobile: ($, { matches }) =>
-      $.evolve({
+    ChangedMediaMobile: ($, { matches }) => {
+      const layout = {
         isMobile: matches,
+        isTablet: $.model.isTablet,
         sidebarOpen: matches ? false : !$.model.isTablet,
-        zoom: matches ? Math.min($.model.zoom, 0.72) : $.model.zoom,
-      }),
+      };
+      return $.evolve({ ...layout, ...fitCamera($.model, layout) });
+    },
 
-    ChangedMediaTablet: ($, { matches }) =>
-      $.evolve({
+    ChangedMediaTablet: ($, { matches }) => {
+      const layout = {
+        isMobile: $.model.isMobile,
         isTablet: matches,
         sidebarOpen: matches ? false : !$.model.isMobile,
-      }),
+      };
+      return $.evolve({ ...layout, ...fitCamera($.model, layout) });
+    },
+
+    // Small phones stay in the mobile layout both ways up, so rotation needs its own refit.
+    ChangedOrientation: ($) =>
+      $.model.isMobile || $.model.isTablet ? $.evolve(fitCamera($.model, $.model)) : $.model,
 
     ChangedSystemDark: ($, { dark }) => {
       const nextModel: Model = { ...$.model, systemDark: dark };
@@ -2292,16 +2305,7 @@ export const ArcDiagramApp = Html.component({
 
     ZoomBy: ($, { delta }) => $.evolve({ zoom: clampZoom($.model.zoom + delta) }),
 
-    ResetView: ($) =>
-      $.evolve({
-        zoom: computeFitZoom($.model.renderedWidth, $.model.renderedHeight, {
-          isMobile: $.model.isMobile,
-          isTablet: $.model.isTablet,
-          sidebarOpen: $.model.sidebarOpen,
-        }),
-        panX: 0,
-        panY: 0,
-      }),
+    ResetView: ($) => $.evolve(fitCamera($.model, $.model)),
 
     ViewportCameraDelta: ($, { scaleFactor, focalX, focalY, dx, dy }) => {
       const oldZoom = $.model.zoom;
@@ -2657,6 +2661,7 @@ export const ArcDiagramApp = Html.component({
     HtmlSubscription.onMediaQuery("(min-width: 769px) and (max-width: 1024px)", (matches) =>
       Message.ChangedMediaTablet({ matches }),
     ),
+    HtmlSubscription.onMediaQuery("(orientation: landscape)", () => Message.ChangedOrientation()),
     HtmlSubscription.onMediaQuery("(prefers-color-scheme: dark)", (dark) =>
       Message.ChangedSystemDark({ dark }),
     ),

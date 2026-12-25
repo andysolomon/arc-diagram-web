@@ -1309,6 +1309,19 @@ body,
   border-color: var(--ui-accent);
 }
 
+/* Narrowest phones: drop the tab icons so the header actions stay on screen */
+@media (max-width: 359px) {
+  .mobile-header {
+    gap: 6px;
+    padding-left: 8px;
+    padding-right: 8px;
+  }
+
+  .mobile-seg-btn svg {
+    display: none;
+  }
+}
+
 /* Mobile bottom-sheet popover & touch sizing */
 @media (max-width: 768px) {
   .popover-top-right,
