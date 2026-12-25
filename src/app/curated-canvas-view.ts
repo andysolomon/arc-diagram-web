@@ -11,7 +11,7 @@ import type {
 import type { FlowchartModel } from "../engine/diagrams/flowchart/model.ts";
 import { renderFlowchartSvgView } from "../engine/diagrams/flowchart/view.ts";
 import { rgba, type ResolvedTheme } from "../engine/themes.ts";
-import type { CanvasSelection, CanvasTool } from "./canvas-view.ts";
+import type { ActiveCanvasDrag, CanvasSelection, CanvasTool } from "./canvas-view.ts";
 
 export interface FlowchartCanvasCallbacks<Msg> {
   readonly onSelectNode: (nodeId: string) => Msg;
@@ -29,6 +29,77 @@ export interface ErCanvasCallbacks<Msg> {
 
 const polylineD = (points: ReadonlyArray<Point>): string =>
   points.map((p, i) => `${i === 0 ? "M" : "L"} ${p.x} ${p.y}`).join(" ");
+
+interface Box {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+/** The two ends of an edge's line, matched to the nodes it joins (layouts may draw a line in either direction). */
+const edgeEnds = (
+  points: ReadonlyArray<Point>,
+  fromBox: Box | undefined,
+): { readonly from: Point; readonly to: Point } | undefined => {
+  const first = points[0];
+  const last = points[points.length - 1];
+  if (first === undefined || last === undefined || points.length < 2) return undefined;
+  if (fromBox === undefined) return { from: first, to: last };
+  const cx = fromBox.x + fromBox.width / 2;
+  const cy = fromBox.y + fromBox.height / 2;
+  const firstIsFrom = Math.hypot(first.x - cx, first.y - cy) <= Math.hypot(last.x - cx, last.y - cy);
+  return firstIsFrom ? { from: first, to: last } : { from: last, to: first };
+};
+
+/**
+ * Round grab handles on both ends of the selected edge. Dragging one onto another node reconnects that end;
+ * while a drag is in progress the handle follows the pointer on a dashed line from the end that stays put.
+ */
+const renderEndpointHandles = <Msg>(
+  h: Html.H<Msg>,
+  theme: ResolvedTheme,
+  edgeIndex: number,
+  ends: { readonly from: Point; readonly to: Point },
+  drag: ActiveCanvasDrag,
+) => {
+  const t = theme.tokens;
+  const dragging = drag._tag === "CuratedEndpoint" && drag.edgeIndex === edgeIndex ? drag : undefined;
+  const handle = (end: "from" | "to") => {
+    const at = dragging?.end === end ? { x: dragging.svgX, y: dragging.svgY } : ends[end];
+    return h.g
+      .class("ia-handle")
+      .attrs({ "data-curated-endpoint": end, "data-curated-edge-index": String(edgeIndex) })
+      .children(
+        h.circle.attrs({ cx: String(at.x), cy: String(at.y), r: "14", fill: "transparent" }),
+        h.circle.class("ia-handle-dot").attrs({
+          cx: String(at.x),
+          cy: String(at.y),
+          r: "5.5",
+          fill: t.paper,
+          stroke: dragging?.end === end && dragging.snapNodeId !== undefined ? t.accent : t.link,
+          "stroke-width": "2.2",
+        }),
+      );
+  };
+  const anchor = dragging === undefined ? undefined : ends[dragging.end === "from" ? "to" : "from"];
+  return h.g.children(
+    dragging !== undefined && anchor !== undefined
+      ? h.line.attrs({
+          x1: String(anchor.x),
+          y1: String(anchor.y),
+          x2: String(dragging.svgX),
+          y2: String(dragging.svgY),
+          stroke: dragging.snapNodeId !== undefined ? t.accent : t.link,
+          "stroke-width": "2",
+          "stroke-dasharray": "5 4",
+          "pointer-events": "none",
+        })
+      : undefined,
+    handle("from"),
+    handle("to"),
+  );
+};
 
 const renderFlowNodeHit = <Msg>(
   h: Html.H<Msg>,
@@ -163,6 +234,7 @@ export const renderInteractiveFlowchartCanvas = <Msg>(
     readonly selection: CanvasSelection;
     readonly connectFromNodeId: string | undefined;
     readonly hoveredNodeId: string | undefined;
+    readonly activeDrag: ActiveCanvasDrag;
   },
   cb: FlowchartCanvasCallbacks<Msg>,
 ) => {
@@ -175,6 +247,25 @@ export const renderInteractiveFlowchartCanvas = <Msg>(
     options.connectFromNodeId !== undefined && options.hoveredNodeId !== undefined
       ? layout.nodes.find((n) => n.node.id === options.hoveredNodeId)
       : undefined;
+  const dropTargetId =
+    options.activeDrag._tag === "CuratedEndpoint" ? options.activeDrag.snapNodeId : undefined;
+  const selectedEdge =
+    options.tool === "select" && options.selection._tag === "FlowEdge"
+      ? layout.edges.find(
+          (pe) =>
+            options.selection._tag === "FlowEdge" &&
+            pe.edge.index === options.selection.edgeIndex &&
+            pe.edge.note === undefined &&
+            pe.edge.stroke !== "invisible",
+        )
+      : undefined;
+  const selectedEdgeEnds =
+    selectedEdge === undefined
+      ? undefined
+      : edgeEnds(
+          selectedEdge.points,
+          layout.nodes.find((n) => n.node.id === selectedEdge.edge.from),
+        );
 
   return h.div.class("curated-svg-host").children(
     renderFlowchartSvgView(h, {
@@ -220,13 +311,18 @@ export const renderInteractiveFlowchartCanvas = <Msg>(
             theme,
             options.selection._tag === "FlowNode" && options.selection.nodeId === pn.node.id,
             options.connectFromNodeId === pn.node.id,
-            options.connectFromNodeId !== undefined &&
-              options.hoveredNodeId === pn.node.id &&
-              options.hoveredNodeId !== options.connectFromNodeId,
+            dropTargetId === pn.node.id ||
+              (options.connectFromNodeId !== undefined &&
+                options.hoveredNodeId === pn.node.id &&
+                options.hoveredNodeId !== options.connectFromNodeId),
             options.tool,
             cb,
           ),
         ),
+
+        selectedEdge !== undefined && selectedEdgeEnds !== undefined
+          ? renderEndpointHandles(h, theme, selectedEdge.edge.index, selectedEdgeEnds, options.activeDrag)
+          : undefined,
 
         fromNode !== undefined && toNode !== undefined && fromNode.node.id !== toNode.node.id
           ? h.line.attrs({
@@ -249,6 +345,7 @@ const renderErEntityHit = <Msg>(
   pe: PositionedEntity,
   theme: ResolvedTheme,
   selected: boolean,
+  dropTarget: boolean,
   cb: ErCanvasCallbacks<Msg>,
 ) => {
   const t = theme.tokens;
@@ -257,16 +354,17 @@ const renderErEntityHit = <Msg>(
     .attr("data-curated-entity", pe.entity.id)
     .on("click", () => cb.onSelectEntity(pe.entity.id))
     .children(
-      selected
+      selected || dropTarget
         ? h.rect.attrs({
             x: String(pe.x - 5),
             y: String(pe.y - 5),
             width: String(pe.width + 10),
             height: String(pe.height + 10),
             rx: "11",
-            fill: "none",
-            stroke: t.link,
+            fill: dropTarget ? rgba(t.accentRgb, 0.08) : "none",
+            stroke: dropTarget ? t.accent : t.link,
             "stroke-width": "1.8",
+            "stroke-dasharray": dropTarget ? "5 3" : undefined,
             "pointer-events": "none",
           })
         : undefined,
@@ -355,10 +453,29 @@ export const renderInteractiveErCanvas = <Msg>(
     readonly dots: boolean;
     readonly tool: CanvasTool;
     readonly selection: CanvasSelection;
+    readonly activeDrag: ActiveCanvasDrag;
   },
   cb: ErCanvasCallbacks<Msg>,
-) =>
-  h.div.class("curated-svg-host").children(
+) => {
+  const dropTargetId =
+    options.activeDrag._tag === "CuratedEndpoint" ? options.activeDrag.snapNodeId : undefined;
+  const selectedRelationship =
+    options.tool === "select" && options.selection._tag === "ErRelationship"
+      ? layout.relationships.find(
+          (pr) =>
+            options.selection._tag === "ErRelationship" &&
+            pr.relationship.index === options.selection.relationshipIndex,
+        )
+      : undefined;
+  const selectedRelationshipEnds =
+    selectedRelationship === undefined
+      ? undefined
+      : edgeEnds(
+          selectedRelationship.points,
+          layout.entities.find((e) => e.entity.id === selectedRelationship.relationship.from.entity),
+        );
+
+  return h.div.class("curated-svg-host").children(
     renderErSvgView(h, {
       model,
       layout,
@@ -402,8 +519,20 @@ export const renderInteractiveErCanvas = <Msg>(
             pe,
             theme,
             options.selection._tag === "ErEntity" && options.selection.entityId === pe.entity.id,
+            dropTargetId === pe.entity.id,
             cb,
           ),
         ),
+
+        selectedRelationship !== undefined && selectedRelationshipEnds !== undefined
+          ? renderEndpointHandles(
+              h,
+              theme,
+              selectedRelationship.relationship.index,
+              selectedRelationshipEnds,
+              options.activeDrag,
+            )
+          : undefined,
       ),
   );
+};

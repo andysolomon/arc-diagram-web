@@ -49,6 +49,9 @@ import {
   findFlowLineForNode,
   FLOW_EDGE_STYLES,
   insertCuratedFlowEdge,
+  reconnectCuratedErRelationship,
+  reconnectCuratedFlowEdge,
+  type CuratedEdgeEnd,
   renameCuratedErRelationship,
   renameCuratedFlowEdge,
   renameCuratedFlowNode,
@@ -161,6 +164,14 @@ type StageGestureEvent =
       readonly svgY: number;
     }
   | {
+      readonly _tag: "DragMove";
+      readonly kind: "curated-endpoint";
+      readonly edgeIndex: number;
+      readonly end: "from" | "to";
+      readonly svgX: number;
+      readonly svgY: number;
+    }
+  | {
       readonly _tag: "NotePlace";
       readonly actorId: string | undefined;
       readonly svgX: number;
@@ -172,10 +183,24 @@ type StageGestureEvent =
 
 type DragCandidate =
   | { readonly kind: "endpoint"; readonly messageIndex: number; readonly end: "from" | "to" }
+  | { readonly kind: "curated-endpoint"; readonly edgeIndex: number; readonly end: "from" | "to" }
   | { readonly kind: "box-resize"; readonly boxIndex: number; readonly handle: BoxResizeHandle }
   | { readonly kind: "actor"; readonly actorId: string }
   | { readonly kind: "message"; readonly messageIndex: number }
   | { readonly kind: "note"; readonly noteIndex: number };
+
+/** Handles that start dragging on press, without waiting for the pointer to travel. */
+const isHandleCandidate = (candidate: DragCandidate | undefined): boolean =>
+  candidate?.kind === "endpoint" ||
+  candidate?.kind === "curated-endpoint" ||
+  candidate?.kind === "box-resize";
+
+const readCuratedEndpoint = (node: Element): DragCandidate | undefined => {
+  const end = node.getAttribute("data-curated-endpoint");
+  const edgeIndex = Number(node.getAttribute("data-curated-edge-index"));
+  if ((end !== "from" && end !== "to") || !Number.isInteger(edgeIndex) || edgeIndex < 0) return undefined;
+  return { kind: "curated-endpoint", edgeIndex, end };
+};
 
 const VALID_RESIZE_HANDLES: ReadonlySet<string> = new Set([
   "nw",
@@ -240,6 +265,18 @@ const detectNearestHandleCandidate = (
     }
   }
 
+  for (const node of stageEl.querySelectorAll("[data-curated-endpoint]")) {
+    const candidate = readCuratedEndpoint(node);
+    if (candidate === undefined) continue;
+    const rect = (node.querySelector(".ia-handle-dot") ?? node).getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) continue;
+    const dist = Math.hypot(clientX - (rect.left + rect.width / 2), clientY - (rect.top + rect.height / 2));
+    if (dist <= bestDist) {
+      bestDist = dist;
+      best = candidate;
+    }
+  }
+
   return best;
 };
 
@@ -257,6 +294,11 @@ const detectDragCandidate = (target: EventTarget | null): DragCandidate | undefi
     ) {
       return { kind: "box-resize", boxIndex: boxIdx, handle: handle as BoxResizeHandle };
     }
+  }
+  const curatedEndpointEl = target.closest("[data-curated-endpoint]");
+  if (curatedEndpointEl !== null) {
+    const candidate = readCuratedEndpoint(curatedEndpointEl);
+    if (candidate !== undefined) return candidate;
   }
   const handleEl = target.closest("[data-drag-handle]");
   if (handleEl !== null) {
@@ -366,6 +408,15 @@ const CanvasViewportGestures = Mount.makeStream(
                   _tag: "DragMove",
                   kind: "endpoint",
                   messageIndex: candidate.messageIndex,
+                  end: candidate.end,
+                  svgX: pt.x,
+                  svgY: pt.y,
+                });
+              } else if (candidate.kind === "curated-endpoint") {
+                Queue.offerUnsafe(queue, {
+                  _tag: "DragMove",
+                  kind: "curated-endpoint",
+                  edgeIndex: candidate.edgeIndex,
                   end: candidate.end,
                   svgX: pt.x,
                   svgY: pt.y,
@@ -488,9 +539,7 @@ const CanvasViewportGestures = Mount.makeStream(
                   ? (detectNearestHandleCandidate(el, t0.clientX, t0.clientY, 34) ??
                     detectDragCandidate(target))
                   : undefined;
-                touchDragLocked =
-                  touchDragCandidate?.kind === "endpoint" ||
-                  touchDragCandidate?.kind === "box-resize";
+                touchDragLocked = isHandleCandidate(touchDragCandidate);
                 if (touchDragLocked && touchDragCandidate !== undefined) {
                   ev.preventDefault();
                   emitDragMove(touchDragCandidate, t0.clientX, t0.clientY);
@@ -634,7 +683,7 @@ const CanvasViewportGestures = Mount.makeStream(
                   detectDragCandidate(ev.target);
                 if (cand !== undefined) {
                   mouseDragCandidate = cand;
-                  if (cand.kind === "endpoint" || cand.kind === "box-resize") {
+                  if (isHandleCandidate(cand)) {
                     ev.preventDefault();
                     mouseMode = "drag-active";
                     try {
@@ -853,6 +902,14 @@ const SelectionSchema = Schema.Union([
 const ActiveDragSchema = Schema.Union([
   Schema.Struct({ _tag: Schema.Literal("None") }),
   Schema.Struct({
+    _tag: Schema.Literal("CuratedEndpoint"),
+    edgeIndex: Schema.Number,
+    end: Schema.Literals(["from", "to"]),
+    svgX: Schema.Number,
+    svgY: Schema.Number,
+    snapNodeId: Schema.optional(Schema.String),
+  }),
+  Schema.Struct({
     _tag: Schema.Literal("Endpoint"),
     messageIndex: Schema.Number,
     end: Schema.Literals(["from", "to"]),
@@ -1045,6 +1102,12 @@ const Message = UiSchema.TaggedEnum({
   DragBoxResizeMoved: {
     boxIndex: Schema.Number,
     handle: Schema.Literals(["nw", "n", "ne", "e", "se", "s", "sw", "w"]),
+    svgX: Schema.Number,
+    svgY: Schema.Number,
+  },
+  DragCuratedEndpointMoved: {
+    edgeIndex: Schema.Number,
+    end: Schema.Literals(["from", "to"]),
     svgX: Schema.Number,
     svgY: Schema.Number,
   },
@@ -1286,6 +1349,57 @@ const browserChromeColor = (surface: string, sheetOpen: boolean): string => {
   // Same dim as .popover-backdrop in styles.css
   const dimmed = compositeOver({ r: 0, g: 0, b: 0, a: 0.25 }, parseColor(surface));
   return `rgb(${dimmed.r}, ${dimmed.g}, ${dimmed.b})`;
+};
+
+/** Moves one end of the edge or relationship at `edgeIndex` in whichever curated diagram is on screen. */
+const reconnectCuratedEdge = (
+  source: string,
+  edgeIndex: number,
+  end: CuratedEdgeEnd,
+  nodeId: string,
+): string => {
+  if (latestRenderedDiagram?.kind === "flowchart") {
+    return reconnectCuratedFlowEdge(source, latestRenderedDiagram.model, edgeIndex, end, nodeId);
+  }
+  if (latestRenderedDiagram?.kind === "er") {
+    return reconnectCuratedErRelationship(source, latestRenderedDiagram.model, edgeIndex, end, nodeId);
+  }
+  return source;
+};
+
+/** How far outside a node the pointer may be and still drop on it, in diagram units. */
+const CURATED_DROP_MARGIN = 14;
+
+/** The node or entity under the pointer that the dragged end could legally move to, if any. */
+const findCuratedDropTarget = (
+  source: string,
+  edgeIndex: number,
+  end: CuratedEdgeEnd,
+  svgX: number,
+  svgY: number,
+): string | undefined => {
+  const boxes: ReadonlyArray<{ readonly id: string; readonly x: number; readonly y: number; readonly width: number; readonly height: number }> =
+    latestRenderedDiagram?.kind === "flowchart"
+      ? latestRenderedDiagram.layout.nodes.map((n) => ({ id: n.node.id, x: n.x, y: n.y, width: n.width, height: n.height }))
+      : latestRenderedDiagram?.kind === "er"
+        ? latestRenderedDiagram.layout.entities.map((e) => ({ id: e.entity.id, x: e.x, y: e.y, width: e.width, height: e.height }))
+        : [];
+  let best: string | undefined = undefined;
+  let bestDist = Number.POSITIVE_INFINITY;
+  for (const box of boxes) {
+    const inside =
+      svgX >= box.x - CURATED_DROP_MARGIN &&
+      svgX <= box.x + box.width + CURATED_DROP_MARGIN &&
+      svgY >= box.y - CURATED_DROP_MARGIN &&
+      svgY <= box.y + box.height + CURATED_DROP_MARGIN;
+    if (!inside) continue;
+    const dist = Math.hypot(svgX - (box.x + box.width / 2), svgY - (box.y + box.height / 2));
+    if (dist < bestDist && reconnectCuratedEdge(source, edgeIndex, end, box.id) !== source) {
+      bestDist = dist;
+      best = box.id;
+    }
+  }
+  return best;
 };
 
 const getDraftForSelection = (source: string, selection: CanvasSelection): string => {
@@ -2493,9 +2607,40 @@ export const ArcDiagramApp = Html.component({
       });
     },
 
+    DragCuratedEndpointMoved: ($, { edgeIndex, end, svgX, svgY }) =>
+      $.evolve({
+        activeDrag: {
+          _tag: "CuratedEndpoint",
+          edgeIndex,
+          end,
+          svgX,
+          svgY,
+          snapNodeId: findCuratedDropTarget($.model.source, edgeIndex, end, svgX, svgY),
+        },
+      }),
+
     DragEnded: ($) => {
       const drag = $.model.activeDrag;
       if (drag._tag === "None") return $.model;
+
+      if (drag._tag === "CuratedEndpoint") {
+        const nextSource =
+          drag.snapNodeId === undefined
+            ? $.model.source
+            : reconnectCuratedEdge($.model.source, drag.edgeIndex, drag.end, drag.snapNodeId);
+        if (nextSource === $.model.source) {
+          return $.evolve({ activeDrag: { _tag: "None" } });
+        }
+        // Reconnecting can add one line above the edge (a kept node declaration), so the edge's line moves with it.
+        const lineShift = nextSource.split(/\r?\n/).length - $.model.source.split(/\r?\n/).length;
+        const nextModel: Model = {
+          ...$.model,
+          ...pushSourceChange($.model, nextSource),
+          activeDrag: { _tag: "None" },
+          syncedLine: $.model.syncedLine === undefined ? undefined : $.model.syncedLine + lineShift,
+        };
+        return $.set(nextModel).run(issueRender(nextModel, nextSource));
+      }
 
       if (drag._tag === "Endpoint") {
         if (drag.snapActorId === undefined) {
@@ -2768,6 +2913,7 @@ export const ArcDiagramApp = Html.component({
             selection: model.selection,
             connectFromNodeId: model.arrowFromActorId,
             hoveredNodeId: model.hoveredActorId,
+            activeDrag: model.activeDrag as ActiveCanvasDrag,
           },
           {
             onSelectNode: (nodeId) => Message.SelectFlowNode({ nodeId }),
@@ -2788,6 +2934,7 @@ export const ArcDiagramApp = Html.component({
             dots: model.dots,
             tool: model.tool,
             selection: model.selection,
+            activeDrag: model.activeDrag as ActiveCanvasDrag,
           },
           {
             onSelectEntity: (entityId) => Message.SelectErEntity({ entityId }),
@@ -3577,6 +3724,7 @@ export const ArcDiagramApp = Html.component({
                         if (ev._tag === "DragEnd") return Message.DragEnded();
                         if (ev._tag === "NotePlace") return Message.PlaceNoteAtY(ev);
                         if (ev.kind === "endpoint") return Message.DragEndpointMoved(ev);
+                        if (ev.kind === "curated-endpoint") return Message.DragCuratedEndpointMoved(ev);
                         if (ev.kind === "box-resize") return Message.DragBoxResizeMoved(ev);
                         if (ev.kind === "actor") return Message.DragActorMoved(ev);
                         if (ev.kind === "note") return Message.DragNoteMoved(ev);
@@ -3750,6 +3898,7 @@ export const ArcDiagramApp = Html.component({
               if (ev._tag === "DragEnd") return Message.DragEnded();
               if (ev._tag === "NotePlace") return Message.PlaceNoteAtY(ev);
               if (ev.kind === "endpoint") return Message.DragEndpointMoved(ev);
+                        if (ev.kind === "curated-endpoint") return Message.DragCuratedEndpointMoved(ev);
               if (ev.kind === "box-resize") return Message.DragBoxResizeMoved(ev);
               if (ev.kind === "actor") return Message.DragActorMoved(ev);
               if (ev.kind === "note") return Message.DragNoteMoved(ev);

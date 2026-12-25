@@ -783,3 +783,137 @@ export const renameCuratedErRelationship = (
   lines[lineNum - 1] = `${m[1]}${m[2]} ${m[3]} ${m[4]} : ${formattedLabel}`;
   return lines.join("\n");
 };
+
+/* ============================================================================
+ * RECONNECTING EDGES (drag an endpoint onto another node or entity)
+ * ============================================================================ */
+
+export type CuratedEdgeEnd = "from" | "to";
+
+/** Keeps a `%% @arc focal-edge` entry pointing at an edge after one of its ends has moved. */
+const retargetFocalEdgeAnnotation = (
+  lines: Array<string>,
+  previous: { readonly from: string; readonly to: string },
+  next: { readonly from: string; readonly to: string },
+  undirected: boolean,
+): void => {
+  const focalIdx = lines.findIndex((l) => /^\s*%%\s*@arc\s+focal-edges?\s*:/i.test(l));
+  if (focalIdx < 0) return;
+  const raw = lines[focalIdx]!;
+  const colon = raw.indexOf(":");
+  const parts = raw
+    .slice(colon + 1)
+    .split(",")
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0)
+    .map((part) => {
+      const m = /^([^\s>]+?)\s*[-.=]+>\s*([^\s>]+)$/.exec(part);
+      if (m === null) return part;
+      if (m[1] === previous.from && m[2] === previous.to) return `${next.from}->${next.to}`;
+      if (undirected && m[1] === previous.to && m[2] === previous.from) return `${next.to}->${next.from}`;
+      return part;
+    });
+  lines[focalIdx] = `${raw.slice(0, colon + 1)} ${parts.join(", ")}`;
+};
+
+/**
+ * Moves one end of a Flowchart edge or State transition to another node.
+ * Returns the source unchanged when the move is not possible: an unknown node, a note, the node the
+ * end is already on, a self-loop, or a State pseudo-state used the wrong way round.
+ */
+export const reconnectCuratedFlowEdge = (
+  source: string,
+  model: FlowchartModel,
+  edgeIndex: number,
+  end: CuratedEdgeEnd,
+  nodeId: string,
+): string => {
+  const edge = model.edges.find((e) => e.index === edgeIndex && e.note === undefined);
+  const target = model.nodes.find((n) => n.id === nodeId);
+  if (edge === undefined || target === undefined || target.shape === "note") return source;
+  const fixedId = end === "from" ? edge.to : edge.from;
+  if (nodeId === (end === "from" ? edge.from : edge.to) || nodeId === fixedId) return source;
+  // `[*]` means "start" on the left of a transition and "end" on the right, so each only fits one side.
+  if (target.shape === "start" && end === "to") return source;
+  if (target.shape === "end" && end === "from") return source;
+
+  const lineNum = findFlowLineForEdge(source, model, edge);
+  if (lineNum === undefined) return source;
+  const lines = source.split(/\r?\n/);
+  const raw = lines[lineNum - 1] ?? "";
+
+  if (model.kind === "state") {
+    const parsed = parseStateTransitionLine(raw, lineNum);
+    if (parsed === undefined) return source;
+    const name = stateEndpointName(model, nodeId);
+    const from = end === "from" ? name : parsed.from;
+    const to = end === "to" ? name : parsed.to;
+    lines[lineNum - 1] =
+      parsed.label.length > 0
+        ? `${parsed.indent}${from} --> ${to} : ${parsed.label}`
+        : `${parsed.indent}${from} --> ${to}`;
+    retargetFocalEdgeAnnotation(lines, { from: parsed.from, to: parsed.to }, { from, to }, false);
+    return lines.join("\n");
+  }
+
+  const parsed = parseSimpleFlowEdgeLine(raw, lineNum);
+  if (parsed === undefined) return source;
+  const replacedToken = end === "from" ? parsed.fromToken : parsed.toToken;
+  const replacedId = end === "from" ? parsed.fromId : parsed.toId;
+  const fromToken = end === "from" ? nodeId : parsed.fromToken;
+  const toToken = end === "to" ? nodeId : parsed.toToken;
+  const rewritten =
+    parsed.label.length > 0
+      ? `${parsed.indent}${fromToken} ${parsed.style}|${parsed.label}| ${toToken}`
+      : `${parsed.indent}${fromToken} ${parsed.style} ${toToken}`;
+  // The node that lost this edge may have been declared here (`B[Label]`), so keep its declaration.
+  const preserved = replacedToken !== replacedId ? [`${parsed.indent}${replacedToken}`] : [];
+  lines.splice(lineNum - 1, 1, ...preserved, rewritten);
+  retargetFocalEdgeAnnotation(
+    lines,
+    { from: parsed.fromId, to: parsed.toId },
+    { from: end === "from" ? nodeId : parsed.fromId, to: end === "to" ? nodeId : parsed.toId },
+    false,
+  );
+  return lines.join("\n");
+};
+
+/**
+ * Moves one end of an ER relationship to another entity, keeping its cardinality and label.
+ * Returns the source unchanged for an unknown entity, the entity the end is already on, or a self-relationship.
+ */
+export const reconnectCuratedErRelationship = (
+  source: string,
+  model: ErModel,
+  relationshipIndex: number,
+  end: CuratedEdgeEnd,
+  entityId: string,
+): string => {
+  const rel = model.relationships.find((r) => r.index === relationshipIndex);
+  if (rel === undefined || !model.entities.some((e) => e.id === entityId)) return source;
+  const movingId = end === "from" ? rel.from.entity : rel.to.entity;
+  const fixedId = end === "from" ? rel.to.entity : rel.from.entity;
+  if (entityId === movingId || entityId === fixedId) return source;
+
+  const lineNum = findErLineForRelationship(source, rel);
+  if (lineNum === undefined) return source;
+  const lines = source.split(/\r?\n/);
+  const m = ER_REL_RE.exec(lines[lineNum - 1] ?? "");
+  if (m === null) return source;
+
+  const unquote = (name: string): string => name.replace(/^"|"$/g, "");
+  const quote = (name: string): string => (/^[A-Za-z0-9_.-]+$/.test(name) ? name : `"${name}"`);
+  // The source line may list the two entities in either order relative to the model's from/to.
+  const movingIsLeft = unquote(m[2]!) === movingId;
+  const left = movingIsLeft ? quote(entityId) : m[2]!;
+  const right = movingIsLeft ? m[4]! : quote(entityId);
+  const label = m[5] === undefined ? "" : ` : ${m[5]}`;
+  lines[lineNum - 1] = `${m[1]}${left} ${m[3]} ${right}${label}`;
+  retargetFocalEdgeAnnotation(
+    lines,
+    { from: movingId, to: fixedId },
+    { from: entityId, to: fixedId },
+    true,
+  );
+  return lines.join("\n");
+};

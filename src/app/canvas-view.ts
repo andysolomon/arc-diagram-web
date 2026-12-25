@@ -39,6 +39,15 @@ export type BoxResizeHandle = "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w";
 export type ActiveCanvasDrag =
   | { readonly _tag: "None" }
   | {
+      /** One end of a Flowchart edge, State transition or ER relationship being dragged to a new node. */
+      readonly _tag: "CuratedEndpoint";
+      readonly edgeIndex: number;
+      readonly end: "from" | "to";
+      readonly svgX: number;
+      readonly svgY: number;
+      readonly snapNodeId: string | undefined;
+    }
+  | {
       readonly _tag: "Endpoint";
       readonly messageIndex: number;
       readonly end: "from" | "to";

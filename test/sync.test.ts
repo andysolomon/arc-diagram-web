@@ -46,6 +46,8 @@ import {
   findErLineForRelationship,
   findFlowLineForNode,
   insertCuratedFlowEdge,
+  reconnectCuratedErRelationship,
+  reconnectCuratedFlowEdge,
   renameCuratedErRelationship,
   renameCuratedFlowEdge,
   renameCuratedFlowNode,
@@ -595,4 +597,79 @@ test("sync invariant: curated ER diagram mutations stay synced with ELK layout a
   );
   assert.equal(r4.kind, "er");
   assert.equal(r4.model.relationships[0]?.focal, true);
+});
+
+test("sync invariant: reconnecting a Flowchart edge keeps its label, style, focal mark and the node it left", async () => {
+  const flow = DIAGRAM_EXAMPLES.find((e) => e.id === "flowchart-ingest")!;
+  const r0 = await assertCuratedFlowInSync(flow.source, "flowchart", "initial flowchart");
+  const edge = r0.model.edges.find((e) => e.from === "Validate" && e.to === "Store")!;
+  assert.equal(edge.focal, true);
+
+  const src = reconnectCuratedFlowEdge(flow.source, r0.model, edge.index, "to", "Done");
+  assert.match(src, /^\s*Validate -->\|yes\| Done$/m);
+  assert.match(src, /^\s*%% @arc focal-edge: Validate->Done$/m);
+  const r1 = await assertCuratedFlowInSync(src, "flowchart", "reconnectCuratedFlowEdge to");
+  const moved = r1.model.edges.find((e) => e.index === edge.index)!;
+  assert.deepEqual([moved.from, moved.to, moved.label, moved.focal], ["Validate", "Done", "yes", true]);
+  // Store was declared on the edge it lost, so its label and shape must survive.
+  assert.equal(r1.model.nodes.find((n) => n.id === "Store")?.shape, r0.model.nodes.find((n) => n.id === "Store")?.shape);
+  assert.equal(r1.model.nodes.find((n) => n.id === "Store")?.label, r0.model.nodes.find((n) => n.id === "Store")?.label);
+  assert.equal(r1.model.nodes.length, r0.model.nodes.length);
+  assert.equal(r1.model.edges.length, r0.model.edges.length);
+
+  const src2 = reconnectCuratedFlowEdge(src, r1.model, edge.index, "from", "API");
+  const r2 = await assertCuratedFlowInSync(src2, "flowchart", "reconnectCuratedFlowEdge from");
+  const moved2 = r2.model.edges.find((e) => e.index === edge.index)!;
+  assert.deepEqual([moved2.from, moved2.to, moved2.focal], ["API", "Done", true]);
+  assert.equal(r2.model.nodes.find((n) => n.id === "Validate")?.shape, "diamond");
+
+  // Moves that make no sense leave the source alone.
+  assert.equal(reconnectCuratedFlowEdge(src, r1.model, edge.index, "to", "Done"), src);
+  assert.equal(reconnectCuratedFlowEdge(src, r1.model, edge.index, "to", "Validate"), src);
+  assert.equal(reconnectCuratedFlowEdge(src, r1.model, edge.index, "to", "Missing"), src);
+});
+
+test("sync invariant: reconnecting a State transition keeps its label and respects start and end", async () => {
+  const st = DIAGRAM_EXAMPLES.find((e) => e.id === "state-deployment")!;
+  const r0 = await assertCuratedFlowInSync(st.source, "state", "initial state diagram");
+  const edge = r0.model.edges.find((e) => e.from === "Cart" && e.to === "Pending")!;
+
+  const src = reconnectCuratedFlowEdge(st.source, r0.model, edge.index, "to", "Paid");
+  assert.match(src, /^\s*Cart --> Paid : checkout$/m);
+  const r1 = await assertCuratedFlowInSync(src, "state", "reconnect state transition");
+  const moved = r1.model.edges.find((e) => e.index === edge.index)!;
+  assert.deepEqual([moved.from, moved.to, moved.label], ["Cart", "Paid", "checkout"]);
+  assert.equal(r1.model.edges.length, r0.model.edges.length);
+
+  const start = r0.model.nodes.find((n) => n.shape === "start" && n.cluster === undefined)!;
+  assert.equal(reconnectCuratedFlowEdge(st.source, r0.model, edge.index, "to", start.id), st.source);
+  const fromStart = reconnectCuratedFlowEdge(st.source, r0.model, edge.index, "from", start.id);
+  assert.match(fromStart, /^\s*\[\*\] --> Pending : checkout$/m);
+  await assertCuratedFlowInSync(fromStart, "state", "reconnect from start");
+});
+
+test("sync invariant: reconnecting an ER relationship keeps its cardinality, label and focal mark", async () => {
+  const er = DIAGRAM_EXAMPLES.find((e) => e.id === "er-billing")!;
+  const render = (source: string) =>
+    Effect.runPromise(renderLiveDiagram(source, { theme: "arc", mode: "dark", dots: true }));
+  const r0 = await render(er.source);
+  assert.equal(r0.kind, "er");
+  const pair = (r: { from: { entity: string }; to: { entity: string } }) => [r.from.entity, r.to.entity].sort();
+  const rel = r0.model.relationships.find((r) => pair(r).join() === "SUBSCRIPTION,WORKSPACE")!;
+  assert.equal(rel.focal, true);
+  const subscriptionEnd = rel.from.entity === "SUBSCRIPTION" ? "from" : "to";
+
+  const src = reconnectCuratedErRelationship(er.source, r0.model, rel.index, subscriptionEnd, "INVOICE");
+  assert.match(src, /^\s*WORKSPACE \|\|--o\{ INVOICE : owns$/m);
+  const r1 = await render(src);
+  assert.equal(r1.kind, "er");
+  const moved = r1.model.relationships.find((r) => r.index === rel.index)!;
+  assert.deepEqual(pair(moved), ["INVOICE", "WORKSPACE"]);
+  assert.equal(moved.label, "owns");
+  assert.equal(moved.focal, true);
+  assert.equal(r1.model.relationships.length, r0.model.relationships.length);
+  assert.equal(r1.model.entities.length, r0.model.entities.length);
+
+  assert.equal(reconnectCuratedErRelationship(er.source, r0.model, rel.index, subscriptionEnd, "WORKSPACE"), er.source);
+  assert.equal(reconnectCuratedErRelationship(er.source, r0.model, rel.index, subscriptionEnd, "NOPE"), er.source);
 });
