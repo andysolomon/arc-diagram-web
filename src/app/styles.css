@@ -66,12 +66,17 @@ body,
   cursor: crosshair;
 }
 
+/* No will-change here: it makes browsers shrink a full-size bitmap when zoomed out, which drops thin lines. */
 .canvas-transform {
   transform-origin: center center;
-  will-change: transform;
   display: flex;
   align-items: center;
   justify-content: center;
+}
+
+/* Keep the highlighted ER relationship at least 1px wide on screen at any zoom (live canvas only, not exports). */
+.canvas-frame [data-relationship-index] > .arc-edge-accent {
+  stroke-width: max(1.6px, calc(1px / var(--canvas-zoom, 1)));
 }
 
 .canvas-frame {

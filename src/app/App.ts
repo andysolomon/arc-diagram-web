@@ -3574,6 +3574,7 @@ export const ArcDiagramApp = Html.component({
                       .class("canvas-transform")
                       .style({
                         transform: `translate(${model.panX}px, ${model.panY}px) scale(${model.zoom})`,
+                        "--canvas-zoom": String(model.zoom),
                       })
                       .children(h.div.class("canvas-frame").children(renderDiagramContent())),
 
@@ -3736,6 +3737,7 @@ export const ArcDiagramApp = Html.component({
             .class("canvas-transform")
             .style({
               transform: `translate(${model.panX}px, ${model.panY}px) scale(${model.zoom})`,
+              "--canvas-zoom": String(model.zoom),
             })
             .children(h.div.class("canvas-frame").children(renderDiagramContent())),
         ),
