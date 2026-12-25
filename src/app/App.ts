@@ -40,27 +40,24 @@ import {
   type SequenceArrowOp,
 } from "../engine/bidirectional.ts";
 import {
-  GRAPH_EDGE_STYLES,
-  GRAPH_NODE_SHAPES,
-  type GraphEdgeStyle,
-  type GraphNodeShape,
-} from "../engine/diagrams/graph/model.ts";
-import { STATE_END_ID, STATE_START_ID } from "../engine/diagrams/graph/parse.ts";
-import {
-  addGraphNode,
-  clearGraphNodePositions,
-  deleteGraphEdge,
-  deleteGraphNode,
-  findGraphElementAtLine,
-  insertGraphEdge,
-  renameGraphEdge,
-  renameGraphNode,
-  retargetGraphEdgeEndpoint,
-  reverseGraphEdge,
-  setGraphEdgeStyle,
-  setGraphNodePosition,
-  setGraphNodeShape,
-} from "../engine/graph-bidirectional.ts";
+  addCuratedFlowNode,
+  deleteCuratedFlowEdge,
+  findCuratedElementAtLine,
+  findErLineForEntity,
+  findErLineForRelationship,
+  findFlowLineForEdge,
+  findFlowLineForNode,
+  FLOW_EDGE_STYLES,
+  insertCuratedFlowEdge,
+  renameCuratedErRelationship,
+  renameCuratedFlowEdge,
+  renameCuratedFlowNode,
+  reverseCuratedFlowEdge,
+  setCuratedFlowEdgeStyle,
+  setCuratedNodeRole,
+  toggleCuratedFocalEdge,
+  toggleCuratedFocalNode,
+} from "../engine/curated-sync.ts";
 import {
   renderSvgToPngBlob,
   triggerBlobDownload,
@@ -87,9 +84,11 @@ import {
   type ActiveCanvasDrag,
   type BoxResizeHandle,
   type CanvasSelection,
-  type CanvasTool,
 } from "./canvas-view.ts";
-import { renderInteractiveGraphCanvas } from "./graph-canvas-view.ts";
+import {
+  renderInteractiveErCanvas,
+  renderInteractiveFlowchartCanvas,
+} from "./curated-canvas-view.ts";
 import { renderHighlightedLine } from "./highlight.ts";
 import * as Icons from "./icons.ts";
 import {
@@ -160,21 +159,6 @@ type StageGestureEvent =
       readonly svgY: number;
     }
   | {
-      readonly _tag: "DragMove";
-      readonly kind: "graph-node";
-      readonly nodeId: string;
-      readonly svgX: number;
-      readonly svgY: number;
-    }
-  | {
-      readonly _tag: "DragMove";
-      readonly kind: "graph-edge-endpoint";
-      readonly edgeIndex: number;
-      readonly end: "from" | "to";
-      readonly svgX: number;
-      readonly svgY: number;
-    }
-  | {
       readonly _tag: "NotePlace";
       readonly actorId: string | undefined;
       readonly svgX: number;
@@ -187,8 +171,6 @@ type StageGestureEvent =
 type DragCandidate =
   | { readonly kind: "endpoint"; readonly messageIndex: number; readonly end: "from" | "to" }
   | { readonly kind: "box-resize"; readonly boxIndex: number; readonly handle: BoxResizeHandle }
-  | { readonly kind: "graph-edge-endpoint"; readonly edgeIndex: number; readonly end: "from" | "to" }
-  | { readonly kind: "graph-node"; readonly nodeId: string }
   | { readonly kind: "actor"; readonly actorId: string }
   | { readonly kind: "message"; readonly messageIndex: number }
   | { readonly kind: "note"; readonly noteIndex: number };
@@ -256,25 +238,6 @@ const detectNearestHandleCandidate = (
     }
   }
 
-  const graphEndpointNodes = stageEl.querySelectorAll("[data-drag-graph-handle]");
-  for (const node of graphEndpointNodes) {
-    const end = node.getAttribute("data-drag-graph-handle");
-    const edgeIdx = Number(node.getAttribute("data-graph-edge-index"));
-    if ((end !== "from" && end !== "to") || !Number.isInteger(edgeIdx) || edgeIdx <= 0) {
-      continue;
-    }
-    const dot = node.querySelector(".ia-handle-dot") ?? node;
-    const rect = dot.getBoundingClientRect();
-    if (rect.width === 0 && rect.height === 0) continue;
-    const cx = rect.left + rect.width / 2;
-    const cy = rect.top + rect.height / 2;
-    const dist = Math.hypot(clientX - cx, clientY - cy);
-    if (dist <= bestDist) {
-      bestDist = dist;
-      best = { kind: "graph-edge-endpoint", edgeIndex: edgeIdx, end };
-    }
-  }
-
   return best;
 };
 
@@ -299,21 +262,6 @@ const detectDragCandidate = (target: EventTarget | null): DragCandidate | undefi
     const msgIdx = Number(handleEl.getAttribute("data-message-index"));
     if ((end === "from" || end === "to") && Number.isInteger(msgIdx) && msgIdx > 0) {
       return { kind: "endpoint", messageIndex: msgIdx, end };
-    }
-  }
-  const graphHandleEl = target.closest("[data-drag-graph-handle]");
-  if (graphHandleEl !== null) {
-    const end = graphHandleEl.getAttribute("data-drag-graph-handle");
-    const edgeIdx = Number(graphHandleEl.getAttribute("data-graph-edge-index"));
-    if ((end === "from" || end === "to") && Number.isInteger(edgeIdx) && edgeIdx > 0) {
-      return { kind: "graph-edge-endpoint", edgeIndex: edgeIdx, end };
-    }
-  }
-  const graphNodeEl = target.closest("[data-drag-graph-node]");
-  if (graphNodeEl !== null) {
-    const nodeId = graphNodeEl.getAttribute("data-drag-graph-node");
-    if (nodeId !== null && nodeId.length > 0) {
-      return { kind: "graph-node", nodeId };
     }
   }
   const noteEl = target.closest("[data-drag-note]");
@@ -351,15 +299,6 @@ const clientToSvg = (
   if (ctm === null) return undefined;
   const pt = new DOMPoint(clientX, clientY).matrixTransform(ctm.inverse());
   return { x: pt.x, y: pt.y };
-};
-
-const isInteractiveDiagramTarget = (target: EventTarget | null): boolean => {
-  if (!(target instanceof Element)) return false;
-  return (
-    target.closest(
-      ".ia-handle, .ia-resize-handle, .ia-actor-card, .ia-lifeline-hit, .ia-message, .ia-note, .ia-box, .ia-fragment, .ia-graph-node, .ia-graph-edge, .floating-pill, .popover-card, button, input, select, textarea",
-    ) !== null
-  );
 };
 
 const stageCenter = (el: HTMLElement): { readonly cx: number; readonly cy: number } => {
@@ -442,23 +381,6 @@ const CanvasViewportGestures = Mount.makeStream(
                   kind: "box-resize",
                   boxIndex: candidate.boxIndex,
                   handle: candidate.handle,
-                  svgX: pt.x,
-                  svgY: pt.y,
-                });
-              } else if (candidate.kind === "graph-edge-endpoint") {
-                Queue.offerUnsafe(queue, {
-                  _tag: "DragMove",
-                  kind: "graph-edge-endpoint",
-                  edgeIndex: candidate.edgeIndex,
-                  end: candidate.end,
-                  svgX: pt.x,
-                  svgY: pt.y,
-                });
-              } else if (candidate.kind === "graph-node") {
-                Queue.offerUnsafe(queue, {
-                  _tag: "DragMove",
-                  kind: "graph-node",
-                  nodeId: candidate.nodeId,
                   svgX: pt.x,
                   svgY: pt.y,
                 });
@@ -566,8 +488,7 @@ const CanvasViewportGestures = Mount.makeStream(
                   : undefined;
                 touchDragLocked =
                   touchDragCandidate?.kind === "endpoint" ||
-                  touchDragCandidate?.kind === "box-resize" ||
-                  touchDragCandidate?.kind === "graph-edge-endpoint";
+                  touchDragCandidate?.kind === "box-resize";
                 if (touchDragLocked && touchDragCandidate !== undefined) {
                   ev.preventDefault();
                   emitDragMove(touchDragCandidate, t0.clientX, t0.clientY);
@@ -623,8 +544,7 @@ const CanvasViewportGestures = Mount.makeStream(
                   const wantsMsg =
                     touchDragCandidate.kind === "message" &&
                     Math.abs(totalDy) > Math.abs(totalDx) * 0.85;
-                  const wantsNote =
-                    touchDragCandidate.kind === "note" || touchDragCandidate.kind === "graph-node";
+                  const wantsNote = touchDragCandidate.kind === "note";
                   if (wantsActor || wantsMsg || wantsNote) {
                     touchDragLocked = true;
                     touch1Moved = true;
@@ -638,10 +558,11 @@ const CanvasViewportGestures = Mount.makeStream(
                 touch1Moved = true;
                 ev.preventDefault();
 
-                // tldraw model: on interactive diagrams, 1-finger pan is ONLY active in Hand tool
-                // (2-finger always pans/zooms). On non-interactive fallback diagrams, 1-finger pan stays enabled.
-                const isInteractiveCanvas = el.querySelector("svg.ia-svg") !== null;
-                if (isInteractiveCanvas && !tools.hand) {
+                // tldraw model: on direct-drag Sequence canvas, 1-finger pan is Hand tool only
+                // (2-finger always pans/zooms). On ELK-laid-out Flowchart/State/ER & fallback, 1-finger pan works directly.
+                const isSequenceCanvas =
+                  el.querySelector('svg.ia-svg[data-canvas-kind="sequence"]') !== null;
+                if (isSequenceCanvas && !tools.hand) {
                   return;
                 }
 
@@ -711,11 +632,7 @@ const CanvasViewportGestures = Mount.makeStream(
                   detectDragCandidate(ev.target);
                 if (cand !== undefined) {
                   mouseDragCandidate = cand;
-                  if (
-                    cand.kind === "endpoint" ||
-                    cand.kind === "box-resize" ||
-                    cand.kind === "graph-edge-endpoint"
-                  ) {
+                  if (cand.kind === "endpoint" || cand.kind === "box-resize") {
                     ev.preventDefault();
                     mouseMode = "drag-active";
                     try {
@@ -731,9 +648,16 @@ const CanvasViewportGestures = Mount.makeStream(
                 }
               }
 
-              // tldraw model: mouse pan via Hand tool, Space+drag, or middle-click (or on non-interactive fallback diagrams)
-              const isInteractiveCanvas = el.querySelector("svg.ia-svg") !== null;
-              const canPan = middleClick || tools.hand || spaceDown || (!isInteractiveCanvas && leftClick);
+              // On Sequence canvas, follow tldraw pan model (Hand tool, Space+drag, middle-click).
+              // On ELK-laid-out Flowchart/State/ER & fallback (no node drag), left-drag also pans when not in Connect tool.
+              const isSequenceCanvas =
+                el.querySelector('svg.ia-svg[data-canvas-kind="sequence"]') !== null;
+              const inArrowTool = el.querySelector("svg.ia-svg.tool-arrow") !== null;
+              const canPan =
+                middleClick ||
+                tools.hand ||
+                spaceDown ||
+                (!isSequenceCanvas && !inArrowTool && leftClick);
               if (!canPan) return;
               if (middleClick) ev.preventDefault();
               mouseMode = "pan";
@@ -797,6 +721,8 @@ const CanvasViewportGestures = Mount.makeStream(
               if (wasActiveDrag) {
                 suppressNextClickUntil = performance.now() + 180;
                 Queue.offerUnsafe(queue, { _tag: "DragEnd" });
+              } else if (mousePanDragged) {
+                suppressNextClickUntil = performance.now() + 120;
               }
             };
 
@@ -878,18 +804,24 @@ const ThemeNameSchema = Schema.Literals(["arc", "chalk", "amber", "cobalt", "ink
 const PolaritySchema = Schema.Literals(["dark", "light", "auto"]);
 const ToolSchema = Schema.Literals(["select", "hand", "actor", "arrow", "fragment", "note"]);
 const ArrowOpSchema = Schema.Literals(["->>", "-->>", "--)", "<<->>", "-x"]);
-const GraphEdgeStyleSchema = Schema.Literals(["-->", "-.->", "==>", "---", "<-->"]);
-const GraphNodeShapeSchema = Schema.Literals([
-  "rect",
-  "rounded",
-  "stadium",
-  "diamond",
-  "database",
-  "circle",
-  "start",
-  "end",
+const FlowEdgeStyleSchema = Schema.Literals(["-->", "-.->", "==>", "---", "<-->"]);
+const RenderedKindSchema = Schema.Literals(["sequence", "flowchart", "er", "fallback"]);
+const RenderEngineSchema = Schema.Literals([
+  "curated-sequence",
+  "curated-flowchart",
+  "curated-state",
+  "curated-er",
+  "mermaid-fallback",
 ]);
-const RenderedKindSchema = Schema.Literals(["sequence", "graph", "fallback"]);
+const ActorRoleSchema = Schema.Literals([
+  "focal",
+  "backend",
+  "store",
+  "external",
+  "input",
+  "optional",
+  "security",
+]);
 const PopoverSchema = Schema.Literals(["none", "examples", "theme", "export"]);
 const MobilePaneSchema = Schema.Literals(["diagram", "mermaid"]);
 const ExportKindSchema = Schema.Literals([
@@ -910,8 +842,10 @@ const SelectionSchema = Schema.Union([
   Schema.Struct({ _tag: Schema.Literal("Note"), noteIndex: Schema.Number }),
   Schema.Struct({ _tag: Schema.Literal("Box"), boxIndex: Schema.Number }),
   Schema.Struct({ _tag: Schema.Literal("Fragment"), fragmentIndex: Schema.Number }),
-  Schema.Struct({ _tag: Schema.Literal("GraphNode"), nodeId: Schema.String }),
-  Schema.Struct({ _tag: Schema.Literal("GraphEdge"), edgeIndex: Schema.Number }),
+  Schema.Struct({ _tag: Schema.Literal("FlowNode"), nodeId: Schema.String }),
+  Schema.Struct({ _tag: Schema.Literal("FlowEdge"), edgeIndex: Schema.Number }),
+  Schema.Struct({ _tag: Schema.Literal("ErEntity"), entityId: Schema.String }),
+  Schema.Struct({ _tag: Schema.Literal("ErRelationship"), relationshipIndex: Schema.Number }),
 ]);
 
 const ActiveDragSchema = Schema.Union([
@@ -955,20 +889,6 @@ const ActiveDragSchema = Schema.Union([
     height: Schema.Number,
     memberIds: Schema.Array(Schema.String),
   }),
-  Schema.Struct({
-    _tag: Schema.Literal("GraphNode"),
-    nodeId: Schema.String,
-    x: Schema.Number,
-    y: Schema.Number,
-  }),
-  Schema.Struct({
-    _tag: Schema.Literal("GraphEdgeEndpoint"),
-    edgeIndex: Schema.Number,
-    end: Schema.Literals(["from", "to"]),
-    svgX: Schema.Number,
-    svgY: Schema.Number,
-    snapNodeId: Schema.optional(Schema.String),
-  }),
 ]);
 
 const ModelSchema = Schema.Struct({
@@ -987,7 +907,7 @@ const ModelSchema = Schema.Struct({
   mobilePane: MobilePaneSchema,
   tool: ToolSchema,
   arrowOp: ArrowOpSchema,
-  graphEdgeStyle: GraphEdgeStyleSchema,
+  flowEdgeStyle: FlowEdgeStyleSchema,
   selection: SelectionSchema,
   activeDrag: ActiveDragSchema,
   arrowFromActorId: Schema.optional(Schema.String),
@@ -1005,10 +925,13 @@ const ModelSchema = Schema.Struct({
   exampleFilter: Schema.String,
   renderRev: Schema.Number,
   renderedKind: RenderedKindSchema,
+  renderedEngine: RenderEngineSchema,
   renderedDiagramType: Schema.String,
   renderedInteractive: Schema.Boolean,
   renderedWidth: Schema.Number,
   renderedHeight: Schema.Number,
+  renderedWarnings: Schema.Array(Schema.String),
+  fallbackReason: Schema.optional(Schema.String),
   needsFit: Schema.Boolean,
   parseError: Schema.optional(Schema.String),
   toast: Schema.optional(Schema.String),
@@ -1026,10 +949,13 @@ const Message = UiSchema.TaggedEnum({
   CompletedRender: {
     ok: Schema.Boolean,
     renderedKind: RenderedKindSchema,
+    engine: RenderEngineSchema,
     diagramType: Schema.String,
     interactive: Schema.Boolean,
     width: Schema.Number,
     height: Schema.Number,
+    warnings: Schema.Array(Schema.String),
+    fallbackReason: Schema.optional(Schema.String),
     error: Schema.optional(Schema.String),
   },
   ToggledSidebar: {},
@@ -1044,20 +970,22 @@ const Message = UiSchema.TaggedEnum({
   SetPopover: { popover: PopoverSchema },
   SetTool: { tool: ToolSchema },
   SetArrowOp: { op: ArrowOpSchema },
-  SetGraphEdgeStyle: { style: GraphEdgeStyleSchema },
+  SetFlowEdgeStyle: { style: FlowEdgeStyleSchema },
   SelectActor: { actorId: Schema.String },
   SelectMessage: { messageIndex: Schema.Number },
   SelectNote: { noteIndex: Schema.Number },
   SelectBox: { boxIndex: Schema.Number },
   SelectFragment: { fragmentIndex: Schema.Number },
-  SelectGraphNode: { nodeId: Schema.String },
-  SelectGraphEdge: { edgeIndex: Schema.Number },
+  SelectFlowNode: { nodeId: Schema.String },
+  SelectFlowEdge: { edgeIndex: Schema.Number },
+  SelectErEntity: { entityId: Schema.String },
+  SelectErRelationship: { relationshipIndex: Schema.Number },
   ClearSelection: {},
   HoverActor: { actorId: Schema.optional(Schema.String) },
   ArrowClickActor: { actorId: Schema.String },
-  ConnectClickGraphNode: { nodeId: Schema.String },
+  ConnectClickFlowNode: { nodeId: Schema.String },
   PlaceActor: {},
-  PlaceGraphNode: {},
+  PlaceFlowNode: {},
   PlaceFragment: { operator: Schema.Literals(["alt", "opt", "loop"]) },
   PlaceBox: {},
   PlaceNoteOnActor: { actorId: Schema.String, afterMessageIndex: Schema.optional(Schema.Number) },
@@ -1068,15 +996,15 @@ const Message = UiSchema.TaggedEnum({
   },
   MoveNoteHorizontal: { direction: Schema.Literals([-1, 1]) },
   ResetBoxBounds: {},
-  ResetGraphLayout: {},
   MutateArrowOp: { op: ArrowOpSchema },
-  SetSelectedGraphNodeShape: { shape: GraphNodeShapeSchema },
-  SetSelectedGraphEdgeStyle: { style: GraphEdgeStyleSchema },
+  SetSelectedFlowEdgeStyle: { style: FlowEdgeStyleSchema },
+  SetSelectedCuratedRole: { role: ActorRoleSchema },
+  ToggleSelectedCuratedFocal: {},
   ToggleActivation: {},
   ToggleFocal: {},
   ReverseMessage: {},
   ReorderSelected: { direction: Schema.Literals([-1, 1]) },
-  SetSelectedActorRole: { role: Schema.Literals(["focal", "backend", "store", "external", "input", "optional", "security"]) },
+  SetSelectedActorRole: { role: ActorRoleSchema },
   SetSelectedFragmentOperator: { operator: Schema.Literals(["alt", "opt", "loop"]) },
   ChangedLabelDraft: { value: Schema.String },
   CommitLabelDraft: {},
@@ -1117,17 +1045,6 @@ const Message = UiSchema.TaggedEnum({
     svgX: Schema.Number,
     svgY: Schema.Number,
   },
-  DragGraphNodeMoved: {
-    nodeId: Schema.String,
-    svgX: Schema.Number,
-    svgY: Schema.Number,
-  },
-  DragGraphEdgeEndpointMoved: {
-    edgeIndex: Schema.Number,
-    end: Schema.Literals(["from", "to"]),
-    svgX: Schema.Number,
-    svgY: Schema.Number,
-  },
   DragEnded: {},
   TriggerExport: { kind: ExportKindSchema },
   CompletedExport: { toast: Schema.String },
@@ -1162,22 +1079,30 @@ const RenderCommand = Command.make(
           return Message.CompletedRender({
             ok: true,
             renderedKind: rendered.kind,
+            engine: rendered.engine,
             diagramType: rendered.diagramType,
-            interactive: rendered.kind === "sequence" || rendered.kind === "graph",
+            interactive: rendered.kind !== "fallback",
             width: rendered.width,
             height: rendered.height,
+            warnings: [...rendered.warnings],
+            fallbackReason: rendered.kind === "fallback" ? rendered.fallbackReason : undefined,
           });
         },
         onFailure: (err) =>
           Message.CompletedRender({
             ok: false,
             renderedKind: latestRenderedDiagram?.kind ?? "fallback",
+            engine: latestRenderedDiagram?.engine ?? "mermaid-fallback",
             diagramType: latestRenderedDiagram?.diagramType ?? "unknown",
             interactive:
-              latestRenderedDiagram?.kind === "sequence" ||
-              latestRenderedDiagram?.kind === "graph",
+              latestRenderedDiagram !== undefined && latestRenderedDiagram.kind !== "fallback",
             width: latestRenderedDiagram?.width ?? 760,
             height: latestRenderedDiagram?.height ?? 440,
+            warnings: [...(latestRenderedDiagram?.warnings ?? [])],
+            fallbackReason:
+              latestRenderedDiagram?.kind === "fallback"
+                ? latestRenderedDiagram.fallbackReason
+                : undefined,
             error: err.message,
           }),
       }),
@@ -1364,15 +1289,27 @@ const getDraftForSelection = (source: string, selection: CanvasSelection): strin
   if (selection._tag === "Fragment") {
     return idx.fragments.find((f) => f.fragmentIndex === selection.fragmentIndex)?.label ?? "";
   }
-  if (selection._tag === "GraphNode" && latestRenderedDiagram?.kind === "graph") {
-    return (
+  if (selection._tag === "FlowNode" && latestRenderedDiagram?.kind === "flowchart") {
+    const raw =
       latestRenderedDiagram.model.nodes.find((n) => n.id === selection.nodeId)?.label ??
-      selection.nodeId
-    );
+      selection.nodeId;
+    return raw.replaceAll("\n", "<br/>");
   }
-  if (selection._tag === "GraphEdge" && latestRenderedDiagram?.kind === "graph") {
+  if (selection._tag === "FlowEdge" && latestRenderedDiagram?.kind === "flowchart") {
     return (
       latestRenderedDiagram.model.edges.find((e) => e.index === selection.edgeIndex)?.label ?? ""
+    );
+  }
+  if (selection._tag === "ErEntity" && latestRenderedDiagram?.kind === "er") {
+    return (
+      latestRenderedDiagram.model.entities.find((e) => e.id === selection.entityId)?.label ??
+      selection.entityId
+    );
+  }
+  if (selection._tag === "ErRelationship" && latestRenderedDiagram?.kind === "er") {
+    return (
+      latestRenderedDiagram.model.relationships.find((r) => r.index === selection.relationshipIndex)
+        ?.label ?? ""
     );
   }
   return "";
@@ -1395,13 +1332,57 @@ const getSyncedLineForSelection = (source: string, selection: CanvasSelection): 
   if (selection._tag === "Fragment") {
     return idx.fragments.find((f) => f.fragmentIndex === selection.fragmentIndex)?.startLine;
   }
-  if (selection._tag === "GraphNode" && latestRenderedDiagram?.kind === "graph") {
-    return latestRenderedDiagram.model.nodes.find((n) => n.id === selection.nodeId)?.line;
+  if (selection._tag === "FlowNode" && latestRenderedDiagram?.kind === "flowchart") {
+    return findFlowLineForNode(source, selection.nodeId, latestRenderedDiagram.model.kind);
   }
-  if (selection._tag === "GraphEdge" && latestRenderedDiagram?.kind === "graph") {
-    return latestRenderedDiagram.model.edges.find((e) => e.index === selection.edgeIndex)?.line;
+  if (selection._tag === "FlowEdge" && latestRenderedDiagram?.kind === "flowchart") {
+    const edge = latestRenderedDiagram.model.edges.find((e) => e.index === selection.edgeIndex);
+    return edge !== undefined
+      ? findFlowLineForEdge(source, latestRenderedDiagram.model, edge)
+      : undefined;
+  }
+  if (selection._tag === "ErEntity") {
+    return findErLineForEntity(source, selection.entityId);
+  }
+  if (selection._tag === "ErRelationship" && latestRenderedDiagram?.kind === "er") {
+    const rel = latestRenderedDiagram.model.relationships.find(
+      (r) => r.index === selection.relationshipIndex,
+    );
+    return rel !== undefined ? findErLineForRelationship(source, rel) : undefined;
   }
   return undefined;
+};
+
+const formatEngineStatus = (model: Model): string => {
+  switch (model.renderedEngine) {
+    case "curated-sequence":
+      return "Curated Sequence · Bidirectional sync";
+    case "curated-flowchart":
+      return "Curated Flowchart · ELK layout";
+    case "curated-state":
+      return "Curated State · ELK layout";
+    case "curated-er":
+      return "Curated ER · ELK layout";
+    case "mermaid-fallback":
+      return model.fallbackReason !== undefined
+        ? `Mermaid fallback · ${model.fallbackReason}`
+        : `Mermaid fallback · ${model.renderedDiagramType}`;
+  }
+};
+
+const formatEngineBadge = (model: Model, fallbackLabel: string): string => {
+  switch (model.renderedEngine) {
+    case "curated-sequence":
+      return "Sequence";
+    case "curated-flowchart":
+      return "Flowchart";
+    case "curated-state":
+      return "State";
+    case "curated-er":
+      return "ER Diagram";
+    case "mermaid-fallback":
+      return fallbackLabel;
+  }
 };
 
 const pushSourceChange = (model: Model, nextSource: string) => ({
@@ -1437,15 +1418,46 @@ const THEME_SWATCH_COLOR: Record<ThemeName, string> = {
   ink: "#7c3aed",
 };
 
-const MOBILE_QUICK_SNIPPETS: ReadonlyArray<{ readonly label: string; readonly text: string }> = [
-  { label: "->>", text: "  A->>B: Call\n" },
-  { label: "-->>", text: "  B-->>A: Return\n" },
-  { label: "--)", text: "  A--)B: Async event\n" },
-  { label: "participant", text: "  participant Svc as Service\n" },
-  { label: "alt", text: "  alt Success\n    A->>B: OK\n  else Error\n    B--xA: Fail\n  end\n" },
-  { label: "loop", text: "  loop Retry\n    A->>B: Attempt\n  end\n" },
-  { label: "Note", text: "  Note over A: Details\n" },
-];
+const MOBILE_QUICK_SNIPPETS_BY_ENGINE: Record<
+  Model["renderedEngine"],
+  ReadonlyArray<{ readonly label: string; readonly text: string }>
+> = {
+  "curated-sequence": [
+    { label: "->>", text: "  A->>B: Call\n" },
+    { label: "-->>", text: "  B-->>A: Return\n" },
+    { label: "--)", text: "  A--)B: Async event\n" },
+    { label: "participant", text: "  participant Svc as Service\n" },
+    { label: "alt", text: "  alt Success\n    A->>B: OK\n  else Error\n    B--xA: Fail\n  end\n" },
+    { label: "loop", text: "  loop Retry\n    A->>B: Attempt\n  end\n" },
+    { label: "Note", text: "  Note over A: Details\n" },
+  ],
+  "curated-flowchart": [
+    { label: "-->", text: "  A --> B[Step]\n" },
+    { label: "-.->", text: "  A -.->|alt| B\n" },
+    { label: "==>", text: "  A ==> B\n" },
+    { label: "subgraph", text: "  subgraph group [Group]\n    A --> B\n  end\n" },
+    { label: "{?}", text: "  Check{Valid?}\n" },
+    { label: "@arc focal", text: "  %% @arc focal-node: NodeId\n" },
+  ],
+  "curated-state": [
+    { label: "-->", text: "  StateA --> StateB : event\n" },
+    { label: "state {}", text: '  state "Composite" as Comp {\n    [*] --> Inner\n  }\n' },
+    { label: "<<choice>>", text: "  state pick <<choice>>\n" },
+    { label: "note", text: "  note right of StateA : Details\n" },
+    { label: "@arc band", text: '  %% @arc band above "Side": StateA\n' },
+  ],
+  "curated-er": [
+    { label: "||--o{", text: "  PARENT ||--o{ CHILD : has\n" },
+    { label: "||--|{", text: "  PARENT ||--|{ CHILD : owns\n" },
+    { label: "|o..o{", text: "  A |o..o{ B : links\n" },
+    { label: "entity {}", text: "  ENTITY {\n    uuid id PK\n    text name\n  }\n" },
+    { label: "@arc focal", text: "  %% @arc focal-node: ENTITY\n" },
+  ],
+  "mermaid-fallback": [
+    { label: "-->", text: "  A --> B\n" },
+    { label: "note", text: "  %% note\n" },
+  ],
+};
 
 /* ============================================================================
  * MAIN EFFECT UI COMPONENT
@@ -1488,7 +1500,7 @@ export const ArcDiagramApp = Html.component({
       mobilePane: "diagram",
       tool: "select",
       arrowOp: "->>",
-      graphEdgeStyle: "-->",
+      flowEdgeStyle: "-->",
       selection: { _tag: "None" },
       activeDrag: { _tag: "None" },
       arrowFromActorId: undefined,
@@ -1506,10 +1518,13 @@ export const ArcDiagramApp = Html.component({
       exampleFilter: "",
       renderRev: 0,
       renderedKind: "sequence",
+      renderedEngine: "curated-sequence",
       renderedDiagramType: "sequence",
       renderedInteractive: true,
       renderedWidth: 760,
       renderedHeight: 440,
+      renderedWarnings: [],
+      fallbackReason: undefined,
       needsFit: true,
       parseError: undefined,
       toast: persisted?.fromUrl === true ? "Loaded shared diagram" : undefined,
@@ -1530,12 +1545,9 @@ export const ArcDiagramApp = Html.component({
     EditedSource: ($, { value, selectionStart }) => {
       const line = computeLineFromOffset(value, selectionStart);
       let selection: CanvasSelection = { _tag: "None" };
-      const graphEl = findGraphElementAtLine(value, line);
-      if (graphEl !== undefined) {
-        selection =
-          graphEl.kind === "graph-node"
-            ? { _tag: "GraphNode", nodeId: graphEl.nodeId }
-            : { _tag: "GraphEdge", edgeIndex: graphEl.edgeIndex };
+      if (latestRenderedDiagram?.kind === "flowchart" || latestRenderedDiagram?.kind === "er") {
+        const synced = findCuratedElementAtLine(value, line, latestRenderedDiagram);
+        if (synced !== undefined) selection = synced;
       } else {
         const idx = indexMermaidSequence(value);
         const el = findElementAtLine(idx, line);
@@ -1566,12 +1578,9 @@ export const ArcDiagramApp = Html.component({
     ChangedCaret: ($, { selectionStart }) => {
       const line = computeLineFromOffset($.model.source, selectionStart);
       let selection: CanvasSelection = $.model.selection;
-      const graphEl = findGraphElementAtLine($.model.source, line);
-      if (graphEl !== undefined) {
-        selection =
-          graphEl.kind === "graph-node"
-            ? { _tag: "GraphNode", nodeId: graphEl.nodeId }
-            : { _tag: "GraphEdge", edgeIndex: graphEl.edgeIndex };
+      if (latestRenderedDiagram?.kind === "flowchart" || latestRenderedDiagram?.kind === "er") {
+        const synced = findCuratedElementAtLine($.model.source, line, latestRenderedDiagram);
+        if (synced !== undefined) selection = synced;
       } else {
         const idx = indexMermaidSequence($.model.source);
         const el = findElementAtLine(idx, line);
@@ -1642,10 +1651,13 @@ export const ArcDiagramApp = Html.component({
       return $.evolve({
         renderRev: $.model.renderRev + 1,
         renderedKind: payload.renderedKind,
+        renderedEngine: payload.engine,
         renderedDiagramType: payload.diagramType,
         renderedInteractive: payload.interactive,
         renderedWidth: payload.width,
         renderedHeight: payload.height,
+        renderedWarnings: payload.warnings,
+        fallbackReason: payload.fallbackReason,
         zoom: nextZoom,
         needsFit: false,
         parseError: payload.ok ? undefined : payload.error,
@@ -1724,7 +1736,7 @@ export const ArcDiagramApp = Html.component({
 
     SetArrowOp: ($, { op }) => $.evolve({ arrowOp: op }),
 
-    SetGraphEdgeStyle: ($, { style }) => $.evolve({ graphEdgeStyle: style }),
+    SetFlowEdgeStyle: ($, { style }) => $.evolve({ flowEdgeStyle: style }),
 
     SelectActor: ($, { actorId }) => {
       const selection: CanvasSelection = { _tag: "Actor", actorId };
@@ -1776,8 +1788,8 @@ export const ArcDiagramApp = Html.component({
       });
     },
 
-    SelectGraphNode: ($, { nodeId }) => {
-      const selection: CanvasSelection = { _tag: "GraphNode", nodeId };
+    SelectFlowNode: ($, { nodeId }) => {
+      const selection: CanvasSelection = { _tag: "FlowNode", nodeId };
       return $.evolve({
         selection,
         syncedLine: getSyncedLineForSelection($.model.source, selection),
@@ -1786,8 +1798,28 @@ export const ArcDiagramApp = Html.component({
       });
     },
 
-    SelectGraphEdge: ($, { edgeIndex }) => {
-      const selection: CanvasSelection = { _tag: "GraphEdge", edgeIndex };
+    SelectFlowEdge: ($, { edgeIndex }) => {
+      const selection: CanvasSelection = { _tag: "FlowEdge", edgeIndex };
+      return $.evolve({
+        selection,
+        syncedLine: getSyncedLineForSelection($.model.source, selection),
+        labelDraft: getDraftForSelection($.model.source, selection),
+        popover: "none",
+      });
+    },
+
+    SelectErEntity: ($, { entityId }) => {
+      const selection: CanvasSelection = { _tag: "ErEntity", entityId };
+      return $.evolve({
+        selection,
+        syncedLine: getSyncedLineForSelection($.model.source, selection),
+        labelDraft: getDraftForSelection($.model.source, selection),
+        popover: "none",
+      });
+    },
+
+    SelectErRelationship: ($, { relationshipIndex }) => {
+      const selection: CanvasSelection = { _tag: "ErRelationship", relationshipIndex };
       return $.evolve({
         selection,
         syncedLine: getSyncedLineForSelection($.model.source, selection),
@@ -1835,27 +1867,28 @@ export const ArcDiagramApp = Html.component({
       return $.set(nextModel).run(issueRender(nextModel, inserted.source));
     },
 
-    ConnectClickGraphNode: ($, { nodeId }) => {
+    ConnectClickFlowNode: ($, { nodeId }) => {
+      if (latestRenderedDiagram?.kind !== "flowchart") return $.model;
       if ($.model.arrowFromActorId === undefined) {
-        return $.evolve({ arrowFromActorId: nodeId, selection: { _tag: "GraphNode", nodeId } });
+        return $.evolve({ arrowFromActorId: nodeId, selection: { _tag: "FlowNode", nodeId } });
       }
       const fromId = $.model.arrowFromActorId;
-      const isState = latestRenderedDiagram?.kind === "graph" && latestRenderedDiagram.model.kind === "state";
+      const isState = latestRenderedDiagram.model.kind === "state";
       const defaultLabel = isState ? "transition" : "";
-      const inserted = insertGraphEdge(
+      const inserted = insertCuratedFlowEdge(
         $.model.source,
+        latestRenderedDiagram.model,
         fromId,
         nodeId,
-        $.model.graphEdgeStyle,
+        $.model.flowEdgeStyle,
         defaultLabel,
       );
-      const selection: CanvasSelection = { _tag: "GraphEdge", edgeIndex: inserted.insertedIndex };
       const nextModel: Model = {
         ...$.model,
         ...pushSourceChange($.model, inserted.source),
         arrowFromActorId: undefined,
         tool: "select",
-        selection,
+        selection: { _tag: "None" },
         syncedLine: inserted.line,
         labelDraft: defaultLabel,
       };
@@ -1876,10 +1909,11 @@ export const ArcDiagramApp = Html.component({
       return $.set(nextModel).run(issueRender(nextModel, res.source));
     },
 
-    PlaceGraphNode: ($) => {
-      const res = addGraphNode($.model.source);
+    PlaceFlowNode: ($) => {
+      if (latestRenderedDiagram?.kind !== "flowchart") return $.model;
+      const res = addCuratedFlowNode($.model.source, latestRenderedDiagram.model);
       if (res.source === $.model.source) return $.model;
-      const selection: CanvasSelection = { _tag: "GraphNode", nodeId: res.nodeId };
+      const selection: CanvasSelection = { _tag: "FlowNode", nodeId: res.nodeId };
       const nextModel: Model = {
         ...$.model,
         ...pushSourceChange($.model, res.source),
@@ -1971,24 +2005,67 @@ export const ArcDiagramApp = Html.component({
       return $.set(nextModel).run(issueRender(nextModel, nextSource));
     },
 
-    ResetGraphLayout: ($) => {
-      const nextSource = clearGraphNodePositions($.model.source);
-      if (nextSource === $.model.source) return $.model;
-      const nextModel: Model = { ...$.model, ...pushSourceChange($.model, nextSource), needsFit: true };
-      return $.set(nextModel).run(issueRender(nextModel, nextSource));
-    },
-
-    SetSelectedGraphNodeShape: ($, { shape }) => {
-      if ($.model.selection._tag !== "GraphNode") return $.model;
-      const nextSource = setGraphNodeShape($.model.source, $.model.selection.nodeId, shape);
+    SetSelectedFlowEdgeStyle: ($, { style }) => {
+      if ($.model.selection._tag !== "FlowEdge" || latestRenderedDiagram?.kind !== "flowchart") {
+        return $.model;
+      }
+      const nextSource = setCuratedFlowEdgeStyle(
+        $.model.source,
+        latestRenderedDiagram.model,
+        $.model.selection.edgeIndex,
+        style,
+      );
       if (nextSource === $.model.source) return $.model;
       const nextModel: Model = { ...$.model, ...pushSourceChange($.model, nextSource) };
       return $.set(nextModel).run(issueRender(nextModel, nextSource));
     },
 
-    SetSelectedGraphEdgeStyle: ($, { style }) => {
-      if ($.model.selection._tag !== "GraphEdge") return $.model;
-      const nextSource = setGraphEdgeStyle($.model.source, $.model.selection.edgeIndex, style);
+    SetSelectedCuratedRole: ($, { role }) => {
+      const sel = $.model.selection;
+      const id =
+        sel._tag === "FlowNode" ? sel.nodeId : sel._tag === "ErEntity" ? sel.entityId : undefined;
+      if (id === undefined) return $.model;
+      const nextSource = setCuratedNodeRole($.model.source, id, role);
+      if (nextSource === $.model.source) return $.model;
+      const nextModel: Model = { ...$.model, ...pushSourceChange($.model, nextSource) };
+      return $.set(nextModel).run(issueRender(nextModel, nextSource));
+    },
+
+    ToggleSelectedCuratedFocal: ($) => {
+      const sel = $.model.selection;
+      let nextSource = $.model.source;
+      if (sel._tag === "FlowNode") {
+        nextSource = toggleCuratedFocalNode($.model.source, sel.nodeId);
+      } else if (sel._tag === "ErEntity") {
+        nextSource = toggleCuratedFocalNode($.model.source, sel.entityId);
+      } else if (sel._tag === "FlowEdge" && latestRenderedDiagram?.kind === "flowchart") {
+        const edge = latestRenderedDiagram.model.edges.find((e) => e.index === sel.edgeIndex);
+        if (edge !== undefined) {
+          const fromName =
+            latestRenderedDiagram.model.kind === "state" &&
+            latestRenderedDiagram.model.nodes.find((n) => n.id === edge.from)?.shape === "start"
+              ? "[*]"
+              : edge.from;
+          const toName =
+            latestRenderedDiagram.model.kind === "state" &&
+            latestRenderedDiagram.model.nodes.find((n) => n.id === edge.to)?.shape === "end"
+              ? "[*]"
+              : edge.to;
+          nextSource = toggleCuratedFocalEdge($.model.source, fromName, toName, false);
+        }
+      } else if (sel._tag === "ErRelationship" && latestRenderedDiagram?.kind === "er") {
+        const rel = latestRenderedDiagram.model.relationships.find(
+          (r) => r.index === sel.relationshipIndex,
+        );
+        if (rel !== undefined) {
+          nextSource = toggleCuratedFocalEdge(
+            $.model.source,
+            rel.from.entity,
+            rel.to.entity,
+            true,
+          );
+        }
+      }
       if (nextSource === $.model.source) return $.model;
       const nextModel: Model = { ...$.model, ...pushSourceChange($.model, nextSource) };
       return $.set(nextModel).run(issueRender(nextModel, nextSource));
@@ -2030,8 +2107,12 @@ export const ArcDiagramApp = Html.component({
         const nextModel: Model = { ...$.model, ...pushSourceChange($.model, nextSource) };
         return $.set(nextModel).run(issueRender(nextModel, nextSource));
       }
-      if ($.model.selection._tag === "GraphEdge") {
-        const nextSource = reverseGraphEdge($.model.source, $.model.selection.edgeIndex);
+      if ($.model.selection._tag === "FlowEdge" && latestRenderedDiagram?.kind === "flowchart") {
+        const nextSource = reverseCuratedFlowEdge(
+          $.model.source,
+          latestRenderedDiagram.model,
+          $.model.selection.edgeIndex,
+        );
         if (nextSource === $.model.source) return $.model;
         const nextModel: Model = { ...$.model, ...pushSourceChange($.model, nextSource) };
         return $.set(nextModel).run(issueRender(nextModel, nextSource));
@@ -2095,22 +2176,53 @@ export const ArcDiagramApp = Html.component({
 
     CommitLabelDraft: ($) => {
       const draft = $.model.labelDraft.trim();
-      if (draft.length === 0) return $.model;
       let nextSource = $.model.source;
       if ($.model.selection._tag === "Message") {
+        if (draft.length === 0) return $.model;
         nextSource = renameMessage($.model.source, $.model.selection.messageIndex, draft);
       } else if ($.model.selection._tag === "Actor") {
+        if (draft.length === 0) return $.model;
         nextSource = renameActor($.model.source, $.model.selection.actorId, draft);
       } else if ($.model.selection._tag === "Note") {
+        if (draft.length === 0) return $.model;
         nextSource = renameNote($.model.source, $.model.selection.noteIndex, draft);
       } else if ($.model.selection._tag === "Box") {
+        if (draft.length === 0) return $.model;
         nextSource = renameBox($.model.source, $.model.selection.boxIndex, draft);
       } else if ($.model.selection._tag === "Fragment") {
+        if (draft.length === 0) return $.model;
         nextSource = renameFragment($.model.source, $.model.selection.fragmentIndex, draft);
-      } else if ($.model.selection._tag === "GraphNode") {
-        nextSource = renameGraphNode($.model.source, $.model.selection.nodeId, draft);
-      } else if ($.model.selection._tag === "GraphEdge") {
-        nextSource = renameGraphEdge($.model.source, $.model.selection.edgeIndex, $.model.labelDraft.trim());
+      } else if (
+        $.model.selection._tag === "FlowNode" &&
+        latestRenderedDiagram?.kind === "flowchart"
+      ) {
+        if (draft.length === 0) return $.model;
+        nextSource = renameCuratedFlowNode(
+          $.model.source,
+          latestRenderedDiagram.model,
+          $.model.selection.nodeId,
+          draft,
+        );
+      } else if (
+        $.model.selection._tag === "FlowEdge" &&
+        latestRenderedDiagram?.kind === "flowchart"
+      ) {
+        nextSource = renameCuratedFlowEdge(
+          $.model.source,
+          latestRenderedDiagram.model,
+          $.model.selection.edgeIndex,
+          draft,
+        );
+      } else if (
+        $.model.selection._tag === "ErRelationship" &&
+        latestRenderedDiagram?.kind === "er"
+      ) {
+        nextSource = renameCuratedErRelationship(
+          $.model.source,
+          latestRenderedDiagram.model,
+          $.model.selection.relationshipIndex,
+          draft,
+        );
       }
       if (nextSource === $.model.source) return $.model;
       const nextModel: Model = { ...$.model, ...pushSourceChange($.model, nextSource) };
@@ -2129,10 +2241,15 @@ export const ArcDiagramApp = Html.component({
         nextSource = unwrapBox($.model.source, $.model.selection.boxIndex);
       } else if ($.model.selection._tag === "Fragment") {
         nextSource = unwrapFragment($.model.source, $.model.selection.fragmentIndex);
-      } else if ($.model.selection._tag === "GraphNode") {
-        nextSource = deleteGraphNode($.model.source, $.model.selection.nodeId);
-      } else if ($.model.selection._tag === "GraphEdge") {
-        nextSource = deleteGraphEdge($.model.source, $.model.selection.edgeIndex);
+      } else if (
+        $.model.selection._tag === "FlowEdge" &&
+        latestRenderedDiagram?.kind === "flowchart"
+      ) {
+        nextSource = deleteCuratedFlowEdge(
+          $.model.source,
+          latestRenderedDiagram.model,
+          $.model.selection.edgeIndex,
+        );
       }
       if (nextSource === $.model.source) return $.model;
       const nextModel: Model = {
@@ -2361,40 +2478,6 @@ export const ArcDiagramApp = Html.component({
       });
     },
 
-    DragGraphNodeMoved: ($, { nodeId, svgX, svgY }) => {
-      if (latestRenderedDiagram?.kind !== "graph") return $.model;
-      const pn = latestRenderedDiagram.layout.nodes.find((n) => n.node.id === nodeId);
-      if (pn === undefined) return $.model;
-      const x = Math.max(16, Math.round(svgX - pn.width / 2));
-      const y = Math.max(16, Math.round(svgY - pn.height / 2));
-      return $.evolve({
-        activeDrag: { _tag: "GraphNode", nodeId, x, y },
-      });
-    },
-
-    DragGraphEdgeEndpointMoved: ($, { edgeIndex, end, svgX, svgY }) => {
-      if (latestRenderedDiagram?.kind !== "graph") return $.model;
-      let nearestId: string | undefined = undefined;
-      let nearestDist = Number.POSITIVE_INFINITY;
-      for (const pn of latestRenderedDiagram.layout.nodes) {
-        const d = Math.hypot(pn.cx - svgX, pn.cy - svgY);
-        if (d < nearestDist) {
-          nearestDist = d;
-          nearestId = pn.node.id;
-        }
-      }
-      return $.evolve({
-        activeDrag: {
-          _tag: "GraphEdgeEndpoint",
-          edgeIndex,
-          end,
-          svgX,
-          svgY,
-          snapNodeId: nearestDist <= 120 ? nearestId : undefined,
-        },
-      });
-    },
-
     DragEnded: ($) => {
       const drag = $.model.activeDrag;
       if (drag._tag === "None") return $.model;
@@ -2541,45 +2624,6 @@ export const ArcDiagramApp = Html.component({
         return $.set(nextModel).run(issueRender(nextModel, nextSource));
       }
 
-      if (drag._tag === "GraphNode") {
-        const nextSource = setGraphNodePosition($.model.source, drag.nodeId, drag.x, drag.y);
-        const selection: CanvasSelection = { _tag: "GraphNode", nodeId: drag.nodeId };
-        const nextModel: Model = {
-          ...$.model,
-          ...pushSourceChange($.model, nextSource),
-          activeDrag: { _tag: "None" },
-          selection,
-          syncedLine: getSyncedLineForSelection(nextSource, selection),
-          labelDraft: getDraftForSelection(nextSource, selection),
-        };
-        return $.set(nextModel).run(issueRender(nextModel, nextSource));
-      }
-
-      if (drag._tag === "GraphEdgeEndpoint") {
-        if (drag.snapNodeId === undefined) {
-          return $.evolve({ activeDrag: { _tag: "None" } });
-        }
-        const nextSource = retargetGraphEdgeEndpoint(
-          $.model.source,
-          drag.edgeIndex,
-          drag.end,
-          drag.snapNodeId,
-        );
-        if (nextSource === $.model.source) {
-          return $.evolve({ activeDrag: { _tag: "None" } });
-        }
-        const selection: CanvasSelection = { _tag: "GraphEdge", edgeIndex: drag.edgeIndex };
-        const nextModel: Model = {
-          ...$.model,
-          ...pushSourceChange($.model, nextSource),
-          activeDrag: { _tag: "None" },
-          selection,
-          syncedLine: getSyncedLineForSelection(nextSource, selection),
-          labelDraft: getDraftForSelection(nextSource, selection),
-        };
-        return $.set(nextModel).run(issueRender(nextModel, nextSource));
-      }
-
       return $.evolve({ activeDrag: { _tag: "None" } });
     },
 
@@ -2630,10 +2674,17 @@ export const ArcDiagramApp = Html.component({
         const lower = ev.key.toLowerCase();
         if (lower === "v") return Message.SetTool({ tool: "select" });
         if (lower === "h") return Message.SetTool({ tool: "hand" });
-        if (lower === "a" && model.renderedInteractive) return Message.SetTool({ tool: "actor" });
-        if (lower === "c" && model.renderedInteractive) return Message.SetTool({ tool: "arrow" });
-        if (lower === "f" && model.renderedInteractive) return Message.SetTool({ tool: "fragment" });
-        if (lower === "n" && model.renderedInteractive) return Message.SetTool({ tool: "note" });
+        if (lower === "a" && model.renderedKind === "sequence") return Message.PlaceActor();
+        if (lower === "a" && model.renderedKind === "flowchart") return Message.PlaceFlowNode();
+        if (lower === "c" && (model.renderedKind === "sequence" || model.renderedKind === "flowchart")) {
+          return Message.SetTool({ tool: "arrow" });
+        }
+        if (lower === "f" && model.renderedKind === "sequence") {
+          return Message.SetTool({ tool: "fragment" });
+        }
+        if (lower === "n" && model.renderedKind === "sequence") {
+          return Message.SetTool({ tool: "note" });
+        }
         if ((ev.key === "Backspace" || ev.key === "Delete") && model.selection._tag !== "None") {
           return Message.DeleteSelected();
         }
@@ -2689,8 +2740,8 @@ export const ArcDiagramApp = Html.component({
           },
         );
       }
-      if (rendered.kind === "graph") {
-        return renderInteractiveGraphCanvas(
+      if (rendered.kind === "flowchart") {
+        return renderInteractiveFlowchartCanvas(
           h,
           rendered.model,
           rendered.layout,
@@ -2698,19 +2749,35 @@ export const ArcDiagramApp = Html.component({
           {
             dots: model.dots,
             tool: model.tool,
-            edgeStyle: model.graphEdgeStyle,
             selection: model.selection,
             connectFromNodeId: model.arrowFromActorId,
             hoveredNodeId: model.hoveredActorId,
-            activeDrag: model.activeDrag as ActiveCanvasDrag,
           },
           {
-            onSelectNode: (nodeId) => Message.SelectGraphNode({ nodeId }),
-            onSelectEdge: (edgeIndex) => Message.SelectGraphEdge({ edgeIndex }),
+            onSelectNode: (nodeId) => Message.SelectFlowNode({ nodeId }),
+            onSelectEdge: (edgeIndex) => Message.SelectFlowEdge({ edgeIndex }),
             onClearSelection: () => Message.ClearSelection(),
-            onConnectClickNode: (nodeId) => Message.ConnectClickGraphNode({ nodeId }),
+            onConnectClickNode: (nodeId) => Message.ConnectClickFlowNode({ nodeId }),
             onHoverNode: (nodeId) => Message.HoverActor({ actorId: nodeId }),
-            onPlaceNode: () => Message.PlaceGraphNode(),
+          },
+        );
+      }
+      if (rendered.kind === "er") {
+        return renderInteractiveErCanvas(
+          h,
+          rendered.model,
+          rendered.layout,
+          activeTheme,
+          {
+            dots: model.dots,
+            tool: model.tool,
+            selection: model.selection,
+          },
+          {
+            onSelectEntity: (entityId) => Message.SelectErEntity({ entityId }),
+            onSelectRelationship: (relationshipIndex) =>
+              Message.SelectErRelationship({ relationshipIndex }),
+            onClearSelection: () => Message.ClearSelection(),
           },
         );
       }
@@ -2975,18 +3042,22 @@ export const ArcDiagramApp = Html.component({
         );
       }
 
-      if (sel._tag === "GraphNode" && latestRenderedDiagram?.kind === "graph") {
-        const gModel = latestRenderedDiagram.model;
-        const gLayout = latestRenderedDiagram.layout;
-        const node = gModel.nodes.find((n) => n.id === sel.nodeId);
+      if (sel._tag === "FlowNode" && latestRenderedDiagram?.kind === "flowchart") {
+        const fModel = latestRenderedDiagram.model;
+        const node = fModel.nodes.find((n) => n.id === sel.nodeId);
         if (node === undefined) return undefined;
-        const isSpecial = node.id === STATE_START_ID || node.id === STATE_END_ID;
+        const isSpecial =
+          node.shape === "start" ||
+          node.shape === "end" ||
+          node.shape === "bar" ||
+          node.shape === "note";
+        const isFocal = node.role === "focal";
         return h.div.class("floating-pill sub-pill").children(
-          h.span.class("type-badge").children(gModel.kind === "state" ? "STATE" : "NODE"),
+          h.span.class("type-badge").children(fModel.kind === "state" ? "STATE" : "NODE"),
           !isSpecial
             ? h.input
                 .class("inline-label-input")
-                .attr("aria-label", "Node label")
+                .attr("aria-label", fModel.kind === "state" ? "State label" : "Node label")
                 .value(model.labelDraft)
                 .on("input", ({ value }) => Message.ChangedLabelDraft({ value }))
                 .on("blur", Message.CommitLabelDraft())
@@ -2995,43 +3066,46 @@ export const ArcDiagramApp = Html.component({
                   ({ key }) => (key === "Enter" ? Message.CommitLabelDraft() : undefined),
                   { preventDefault: true },
                 )
-            : h.span.class("hint-banner").children(node.label),
-          gModel.kind === "flowchart"
+            : h.span.class("hint-banner").children(node.shape.toUpperCase()),
+          !isSpecial ? h.span.class("pill-sep") : undefined,
+          !isSpecial
             ? h.select
                 .class("role-select")
-                .attr("aria-label", "Node shape")
-                .value(node.shape)
+                .attr("aria-label", "Node role")
+                .value(node.role)
                 .on("change", ({ value }) =>
-                  Message.SetSelectedGraphNodeShape({ shape: value as GraphNodeShape }),
+                  Message.SetSelectedCuratedRole({ role: value as ActorRole }),
                 )
                 .children(
-                  ...GRAPH_NODE_SHAPES.map((s) =>
-                    h.option.attr("value", s.shape).selected(s.shape === node.shape).children(s.label),
+                  ...ACTOR_ROLES.map((r) =>
+                    h.option.attr("value", r).selected(r === node.role).children(r),
                   ),
                 )
             : undefined,
-          gLayout.hasCustomLayout
-            ? h.button
-                .class("icon-btn")
-                .attr("title", "Reset dragged positions to auto-layout")
-                .on("click", Message.ResetGraphLayout())
-                .children("Reset layout")
-            : undefined,
           !isSpecial
             ? h.button
-                .class("icon-btn is-danger")
-                .attr("title", "Delete node")
-                .attr("aria-label", "Delete node")
-                .on("click", Message.DeleteSelected())
-                .children(Icons.TrashIcon(h))
+                .class("icon-btn", isFocal && "is-active")
+                .attr("title", "Toggle focal highlight")
+                .on("click", Message.ToggleSelectedCuratedFocal())
+                .children(Icons.SparklesIcon(h))
             : undefined,
         );
       }
 
-      if (sel._tag === "GraphEdge" && latestRenderedDiagram?.kind === "graph") {
-        const gModel = latestRenderedDiagram.model;
-        const edge = gModel.edges.find((e) => e.index === sel.edgeIndex);
+      if (sel._tag === "FlowEdge" && latestRenderedDiagram?.kind === "flowchart") {
+        const fModel = latestRenderedDiagram.model;
+        const edge = fModel.edges.find((e) => e.index === sel.edgeIndex && e.note === undefined);
         if (edge === undefined) return undefined;
+        const currentStyle =
+          edge.stroke === "dotted"
+            ? "-.->"
+            : edge.stroke === "thick"
+              ? "==>"
+              : edge.headEnd === "none"
+                ? "---"
+                : edge.headStart === "arrow" && edge.headEnd === "arrow"
+                  ? "<-->"
+                  : "-->";
         return h.div.class("floating-pill sub-pill").children(
           h.input
             .class("inline-label-input")
@@ -3045,17 +3119,22 @@ export const ArcDiagramApp = Html.component({
               ({ key }) => (key === "Enter" ? Message.CommitLabelDraft() : undefined),
               { preventDefault: true },
             ),
-          gModel.kind === "flowchart" ? h.span.class("pill-sep") : undefined,
-          ...(gModel.kind === "flowchart"
-            ? GRAPH_EDGE_STYLES.map((item) =>
+          fModel.kind === "flowchart" ? h.span.class("pill-sep") : undefined,
+          ...(fModel.kind === "flowchart"
+            ? FLOW_EDGE_STYLES.map((item) =>
                 h.button
-                  .class("icon-btn arrow-op-btn", edge.style === item.style && "is-active")
+                  .class("icon-btn arrow-op-btn", currentStyle === item.style && "is-active")
                   .attr("title", item.label)
-                  .on("click", Message.SetSelectedGraphEdgeStyle({ style: item.style }))
+                  .on("click", Message.SetSelectedFlowEdgeStyle({ style: item.style }))
                   .children(item.style),
               )
             : []),
           h.span.class("pill-sep"),
+          h.button
+            .class("icon-btn", edge.focal && "is-active")
+            .attr("title", "Toggle focal highlight")
+            .on("click", Message.ToggleSelectedCuratedFocal())
+            .children(Icons.SparklesIcon(h)),
           h.button
             .class("icon-btn")
             .attr("title", "Reverse direction")
@@ -3070,23 +3149,80 @@ export const ArcDiagramApp = Html.component({
         );
       }
 
+      if (sel._tag === "ErEntity" && latestRenderedDiagram?.kind === "er") {
+        const entity = latestRenderedDiagram.model.entities.find((e) => e.id === sel.entityId);
+        if (entity === undefined) return undefined;
+        const isFocal = entity.role === "focal";
+        return h.div.class("floating-pill sub-pill").children(
+          h.span.class("type-badge").children(entity.join ? "JOIN" : "ENTITY"),
+          h.span.class("hint-banner").children(entity.label),
+          h.span.class("pill-sep"),
+          h.select
+            .class("role-select")
+            .attr("aria-label", "Entity role")
+            .value(entity.role)
+            .on("change", ({ value }) =>
+              Message.SetSelectedCuratedRole({ role: value as ActorRole }),
+            )
+            .children(
+              ...ACTOR_ROLES.map((r) =>
+                h.option.attr("value", r).selected(r === entity.role).children(r),
+              ),
+            ),
+          h.button
+            .class("icon-btn", isFocal && "is-active")
+            .attr("title", "Toggle focal entity")
+            .on("click", Message.ToggleSelectedCuratedFocal())
+            .children(Icons.SparklesIcon(h)),
+        );
+      }
+
+      if (sel._tag === "ErRelationship" && latestRenderedDiagram?.kind === "er") {
+        const rel = latestRenderedDiagram.model.relationships.find(
+          (r) => r.index === sel.relationshipIndex,
+        );
+        if (rel === undefined) return undefined;
+        return h.div.class("floating-pill sub-pill").children(
+          h.span.class("type-badge").children("RELATION"),
+          h.input
+            .class("inline-label-input")
+            .attr("aria-label", "Relationship label")
+            .attr("placeholder", "Relationship label...")
+            .value(model.labelDraft)
+            .on("input", ({ value }) => Message.ChangedLabelDraft({ value }))
+            .on("blur", Message.CommitLabelDraft())
+            .on(
+              "keydown",
+              ({ key }) => (key === "Enter" ? Message.CommitLabelDraft() : undefined),
+              { preventDefault: true },
+            ),
+          h.span.class("pill-sep"),
+          h.button
+            .class("icon-btn", rel.focal && "is-active")
+            .attr("title", "Toggle focal relationship")
+            .on("click", Message.ToggleSelectedCuratedFocal())
+            .children(Icons.SparklesIcon(h)),
+        );
+      }
+
       return undefined;
     };
 
     const renderToolSubBar = () => {
       if (!model.renderedInteractive) return undefined;
       if (model.tool === "arrow") {
-        const isGraph = model.renderedKind === "graph";
+        const isFlow = model.renderedKind === "flowchart";
         const isState =
-          latestRenderedDiagram?.kind === "graph" && latestRenderedDiagram.model.kind === "state";
-        const unit = isState ? "state" : isGraph ? "node" : "actor";
+          latestRenderedDiagram?.kind === "flowchart" &&
+          latestRenderedDiagram.model.kind === "state";
+        const unit = isState ? "state" : isFlow ? "node" : "actor";
         const hintText =
           model.arrowFromActorId === undefined
             ? model.isMobile
               ? `Tap source ${unit}`
               : `Click source ${unit}`
             : `From ${model.arrowFromActorId} -> ${model.isMobile ? "tap target" : "click target"}`;
-        if (isGraph) {
+        if (isFlow) {
           if (isState) {
             return h.div.class("floating-pill hint-banner").children(hintText);
           }
@@ -3094,22 +3230,22 @@ export const ArcDiagramApp = Html.component({
             return h.div.class("sub-stack").children(
               h.div.class("floating-pill hint-banner").children(hintText),
               h.div.class("floating-pill sub-pill").children(
-                ...GRAPH_EDGE_STYLES.map((item) =>
+                ...FLOW_EDGE_STYLES.map((item) =>
                   h.button
-                    .class("icon-btn arrow-op-btn", model.graphEdgeStyle === item.style && "is-active")
+                    .class("icon-btn arrow-op-btn", model.flowEdgeStyle === item.style && "is-active")
                     .attr("title", item.label)
-                    .on("click", Message.SetGraphEdgeStyle({ style: item.style }))
+                    .on("click", Message.SetFlowEdgeStyle({ style: item.style }))
                     .children(item.style),
                 ),
               ),
             );
           }
           return h.div.class("floating-pill sub-pill").children(
-            ...GRAPH_EDGE_STYLES.map((item) =>
+            ...FLOW_EDGE_STYLES.map((item) =>
               h.button
-                .class("icon-btn arrow-op-btn", model.graphEdgeStyle === item.style && "is-active")
+                .class("icon-btn arrow-op-btn", model.flowEdgeStyle === item.style && "is-active")
                 .attr("title", item.label)
-                .on("click", Message.SetGraphEdgeStyle({ style: item.style }))
+                .on("click", Message.SetFlowEdgeStyle({ style: item.style }))
                 .children(`${item.label} ${item.style}`),
             ),
             h.span.class("pill-sep"),
@@ -3217,7 +3353,9 @@ export const ArcDiagramApp = Html.component({
                         h.div.class("example-item-title").children(ex.name),
                         h.div.class("example-item-desc").children(ex.description),
                       ),
-                      h.span.class("type-badge").children(ex.typeLabel),
+                      h.span
+                        .class("type-badge", !ex.curated && "is-fallback")
+                        .children(ex.typeLabel),
                     ),
                 ),
               ),
@@ -3420,10 +3558,6 @@ export const ArcDiagramApp = Html.component({
                         if (ev._tag === "NotePlace") return Message.PlaceNoteAtY(ev);
                         if (ev.kind === "endpoint") return Message.DragEndpointMoved(ev);
                         if (ev.kind === "box-resize") return Message.DragBoxResizeMoved(ev);
-                        if (ev.kind === "graph-node") return Message.DragGraphNodeMoved(ev);
-                        if (ev.kind === "graph-edge-endpoint") {
-                          return Message.DragGraphEdgeEndpointMoved(ev);
-                        }
                         if (ev.kind === "actor") return Message.DragActorMoved(ev);
                         if (ev.kind === "note") return Message.DragNoteMoved(ev);
                         return Message.DragMessageMoved(ev);
@@ -3470,21 +3604,32 @@ export const ArcDiagramApp = Html.component({
                               .attr("aria-label", "Pan")
                               .on("click", Message.SetTool({ tool: "hand" }))
                               .children(Icons.HandIcon(h, 18)),
-                            h.button
-                              .class("mobile-tool-btn")
-                              .attr("aria-label", model.renderedKind === "graph" ? "Add node" : "Add actor")
-                              .on(
-                                "click",
-                                model.renderedKind === "graph"
-                                  ? Message.PlaceGraphNode()
-                                  : Message.PlaceActor(),
-                              )
-                              .children(Icons.UserPlusIcon(h, 18)),
-                            h.button
-                              .class("mobile-tool-btn", model.tool === "arrow" && "is-active")
-                              .attr("aria-label", "Connect arrow")
-                              .on("click", Message.SetTool({ tool: "arrow" }))
-                              .children(Icons.ArrowRightIcon(h, 18)),
+                            model.renderedKind === "sequence" || model.renderedKind === "flowchart"
+                              ? h.button
+                                  .class("mobile-tool-btn")
+                                  .attr(
+                                    "aria-label",
+                                    model.renderedKind === "flowchart" ? "Add node" : "Add actor",
+                                  )
+                                  .on(
+                                    "click",
+                                    model.renderedKind === "flowchart"
+                                      ? Message.PlaceFlowNode()
+                                      : Message.PlaceActor(),
+                                  )
+                                  .children(
+                                    model.renderedKind === "flowchart"
+                                      ? Icons.PlusIcon(h, 18)
+                                      : Icons.UserPlusIcon(h, 18),
+                                  )
+                              : undefined,
+                            model.renderedKind === "sequence" || model.renderedKind === "flowchart"
+                              ? h.button
+                                  .class("mobile-tool-btn", model.tool === "arrow" && "is-active")
+                                  .attr("aria-label", "Connect arrow")
+                                  .on("click", Message.SetTool({ tool: "arrow" }))
+                                  .children(Icons.ArrowRightIcon(h, 18))
+                              : undefined,
                             h.button
                               .class("mobile-tool-btn")
                               .attr("aria-label", "Undo")
@@ -3504,9 +3649,15 @@ export const ArcDiagramApp = Html.component({
                         .children(
                           model.parseError !== undefined
                             ? model.parseError
-                            : `${activeExample.name} · ${model.renderedDiagramType}`,
+                            : `${activeExample.name} · ${formatEngineBadge(model, model.renderedDiagramType)}`,
                         ),
                     ),
+                    model.parseError === undefined && model.renderedWarnings.length > 0
+                      ? h.span
+                          .class("warning-pill")
+                          .attr("title", model.renderedWarnings.join("\n"))
+                          .children(`${model.renderedWarnings.length}w`)
+                      : undefined,
                     h.div.style({ display: "flex", gap: "4px" }).children(
                       h.button
                         .class("icon-btn")
@@ -3524,7 +3675,7 @@ export const ArcDiagramApp = Html.component({
                   ),
                   renderCodeEditorSurface(),
                   h.div.class("mobile-quick-bar").children(
-                    ...MOBILE_QUICK_SNIPPETS.map((item) =>
+                    ...MOBILE_QUICK_SNIPPETS_BY_ENGINE[model.renderedEngine].map((item) =>
                       h.button
                         .class("quick-chip")
                         .on("click", Message.InsertedSnippet({ snippet: item.text }))
@@ -3569,10 +3720,6 @@ export const ArcDiagramApp = Html.component({
               if (ev._tag === "NotePlace") return Message.PlaceNoteAtY(ev);
               if (ev.kind === "endpoint") return Message.DragEndpointMoved(ev);
               if (ev.kind === "box-resize") return Message.DragBoxResizeMoved(ev);
-              if (ev.kind === "graph-node") return Message.DragGraphNodeMoved(ev);
-              if (ev.kind === "graph-edge-endpoint") {
-                return Message.DragGraphEdgeEndpointMoved(ev);
-              }
               if (ev.kind === "actor") return Message.DragActorMoved(ev);
               if (ev.kind === "note") return Message.DragNoteMoved(ev);
               return Message.DragMessageMoved(ev);
@@ -3614,7 +3761,9 @@ export const ArcDiagramApp = Html.component({
                 .children(
                   Icons.BookOpenIcon(h),
                   h.span.class("example-trigger-name").children(activeExample.name),
-                  h.span.class("type-badge").children(activeExample.typeLabel),
+                  h.span
+                    .class("type-badge")
+                    .children(formatEngineBadge(model, activeExample.typeLabel)),
                 ),
             ),
 
@@ -3625,14 +3774,22 @@ export const ArcDiagramApp = Html.component({
                 h.span.class("status-dot", model.parseError === undefined ? "is-ok" : "is-err"),
                 h.span
                   .class("sheet-status-msg", model.parseError !== undefined && "is-err")
+                  .attr(
+                    "title",
+                    model.parseError !== undefined ? model.parseError : formatEngineStatus(model),
+                  )
                   .children(
-                    model.parseError !== undefined
-                      ? model.parseError
-                      : model.renderedInteractive
-                        ? "Curated Arc renderer · Bidirectional sync"
-                        : `Mermaid fallback · ${model.renderedDiagramType}`,
+                    model.parseError !== undefined ? model.parseError : formatEngineStatus(model),
                   ),
               ),
+              model.parseError === undefined && model.renderedWarnings.length > 0
+                ? h.span
+                    .class("warning-pill")
+                    .attr("title", model.renderedWarnings.join("\n"))
+                    .children(
+                      `${model.renderedWarnings.length} ${model.renderedWarnings.length === 1 ? "warn" : "warns"}`,
+                    )
+                : undefined,
               h.span.children(`${model.source.split(/\r?\n/).length} ln`),
             ),
           )
@@ -3650,7 +3807,7 @@ export const ArcDiagramApp = Html.component({
               .class("icon-btn")
               .attr("title", "Switch example diagram")
               .on("click", Message.SetPopover({ popover: "examples" }))
-              .children(Icons.BookOpenIcon(h), activeExample.typeLabel),
+              .children(Icons.BookOpenIcon(h), formatEngineBadge(model, activeExample.typeLabel)),
           ),
 
       // Top-Right Action Bar (Undo/Redo, Theme, Export)
@@ -3705,7 +3862,9 @@ export const ArcDiagramApp = Html.component({
               .attr("title", "Hand / Pan (H)")
               .on("click", Message.SetTool({ tool: "hand" }))
               .children(Icons.HandIcon(h), h.span.class("tool-key").children("H")),
-            model.renderedInteractive ? h.span.class("pill-sep") : undefined,
+            model.renderedKind === "sequence" || model.renderedKind === "flowchart"
+              ? h.span.class("pill-sep")
+              : undefined,
             model.renderedKind === "sequence"
               ? h.button
                   .class("icon-btn tool-btn", model.tool === "actor" && "is-active")
@@ -3713,33 +3872,33 @@ export const ArcDiagramApp = Html.component({
                   .on("click", Message.PlaceActor())
                   .children(Icons.UserPlusIcon(h), "Actor", h.span.class("tool-key").children("A"))
               : undefined,
-            model.renderedKind === "graph"
+            model.renderedKind === "flowchart"
               ? h.button
                   .class("icon-btn tool-btn")
                   .attr("title", "Add node (A)")
-                  .on("click", Message.PlaceGraphNode())
+                  .on("click", Message.PlaceFlowNode())
                   .children(
                     Icons.PlusIcon(h),
-                    latestRenderedDiagram?.kind === "graph" &&
+                    latestRenderedDiagram?.kind === "flowchart" &&
                       latestRenderedDiagram.model.kind === "state"
                       ? "State"
                       : "Node",
                     h.span.class("tool-key").children("A"),
                   )
               : undefined,
-            model.renderedInteractive
+            model.renderedKind === "sequence" || model.renderedKind === "flowchart"
               ? h.button
                   .class("icon-btn tool-btn", model.tool === "arrow" && "is-active")
                   .attr(
                     "title",
-                    model.renderedKind === "graph"
+                    model.renderedKind === "flowchart"
                       ? "Connect two nodes (C)"
                       : "Draw arrow between lifelines (C)",
                   )
                   .on("click", Message.SetTool({ tool: "arrow" }))
                   .children(
                     Icons.ArrowRightIcon(h),
-                    model.renderedKind === "graph" ? "Connect" : "Arrow",
+                    model.renderedKind === "flowchart" ? "Connect" : "Arrow",
                     h.span.class("tool-key").children("C"),
                   )
               : undefined,

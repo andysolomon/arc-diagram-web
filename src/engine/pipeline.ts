@@ -1,19 +1,30 @@
 import { Effect } from "effect";
-import { layoutGraphDiagram, type GraphLayout } from "./diagrams/graph/layout.ts";
-import type { GraphDiagramModel } from "./diagrams/graph/model.ts";
-import { parseGraphModel } from "./diagrams/graph/parse.ts";
-import { renderGraphSvgString } from "./diagrams/graph/svg.ts";
+import { buildErMxFile } from "./diagrams/er/drawio.ts";
+import { layoutErDiagram, type ErLayout } from "./diagrams/er/layout.ts";
+import type { ErModel } from "./diagrams/er/model.ts";
+import { normalizeErModel } from "./diagrams/er/normalize.ts";
+import { erCuratedView } from "./diagrams/er/view.ts";
+import { buildFlowchartMxFile } from "./diagrams/flowchart/drawio.ts";
+import { layoutFlowchart, type FlowchartLayout } from "./diagrams/flowchart/layout.ts";
+import type { FlowchartModel } from "./diagrams/flowchart/model.ts";
+import { normalizeFlowchartModel } from "./diagrams/flowchart/normalize.ts";
+import { flowchartCuratedView } from "./diagrams/flowchart/view.ts";
 import { buildSequenceMxFile } from "./diagrams/sequence/drawio.ts";
 import { layoutSequenceDiagram, type SequenceLayout } from "./diagrams/sequence/layout.ts";
 import type { SequenceDiagramModel } from "./diagrams/sequence/model.ts";
 import { normalizeSequenceModel } from "./diagrams/sequence/normalize.ts";
+import {
+  buildSequenceDarkCss,
+  renderSequenceSvgView,
+  type SequenceSvgProps,
+} from "./diagrams/sequence/view.ts";
+import type { CuratedView } from "./diagrams/shared/svg.ts";
+import { normalizeStateModel } from "./diagrams/state/normalize.ts";
+import type { CuratedEngine } from "./engine.ts";
 import type { ArcDiagramError } from "./errors.ts";
 import { buildFallbackMxFile, embedDrawioContent } from "./export/drawio.ts";
 import { renderDiagramHtml } from "./export/html.ts";
-import {
-  enrichSvgAccessibilityAndSource,
-  renderSequenceSvgString,
-} from "./export/svg.ts";
+import { enrichSvgAccessibilityAndSource, renderCuratedSvgString } from "./export/svg.ts";
 import {
   buildMermaidFallbackDarkCss,
   prepareMermaid,
@@ -35,8 +46,11 @@ export interface LiveRenderOptions {
 
 export interface RenderedSequenceResult {
   readonly kind: "sequence";
+  readonly engine: "curated-sequence";
   readonly diagramType: string;
   readonly renderer: "curated";
+  readonly title: string;
+  readonly eyebrow: string;
   readonly theme: ResolvedTheme;
   readonly model: SequenceDiagramModel;
   readonly layout: SequenceLayout;
@@ -46,13 +60,32 @@ export interface RenderedSequenceResult {
   readonly warnings: ReadonlyArray<string>;
 }
 
-export interface RenderedGraphResult {
-  readonly kind: "graph";
+export interface RenderedFlowchartResult {
+  readonly kind: "flowchart";
+  readonly engine: "curated-flowchart" | "curated-state";
   readonly diagramType: string;
   readonly renderer: "curated";
+  readonly title: string;
+  readonly eyebrow: string;
   readonly theme: ResolvedTheme;
-  readonly model: GraphDiagramModel;
-  readonly layout: GraphLayout;
+  readonly model: FlowchartModel;
+  readonly layout: FlowchartLayout;
+  readonly svg: string;
+  readonly width: number;
+  readonly height: number;
+  readonly warnings: ReadonlyArray<string>;
+}
+
+export interface RenderedErResult {
+  readonly kind: "er";
+  readonly engine: "curated-er";
+  readonly diagramType: string;
+  readonly renderer: "curated";
+  readonly title: string;
+  readonly eyebrow: string;
+  readonly theme: ResolvedTheme;
+  readonly model: ErModel;
+  readonly layout: ErLayout;
   readonly svg: string;
   readonly width: number;
   readonly height: number;
@@ -61,8 +94,12 @@ export interface RenderedGraphResult {
 
 export interface RenderedFallbackResult {
   readonly kind: "fallback";
+  readonly engine: "mermaid-fallback";
   readonly diagramType: string;
   readonly renderer: "mermaid-fallback";
+  readonly fallbackReason?: string | undefined;
+  readonly title: string;
+  readonly eyebrow: string;
   readonly theme: ResolvedTheme;
   readonly svg: string;
   readonly width: number;
@@ -72,14 +109,30 @@ export interface RenderedFallbackResult {
 
 export type RenderedDiagram =
   | RenderedSequenceResult
-  | RenderedGraphResult
+  | RenderedFlowchartResult
+  | RenderedErResult
   | RenderedFallbackResult;
+
+const sequenceCuratedView = (props: SequenceSvgProps): CuratedView => ({
+  componentName: "ArcSequenceSvg",
+  render: (h) => renderSequenceSvgView(h, props),
+  darkCss: buildSequenceDarkCss,
+});
+
+const isFlowchartType = (diagramType: string): boolean =>
+  diagramType === "flowchart-v2" ||
+  diagramType === "flowchart" ||
+  diagramType === "flowchart-elk";
+
+const isStateType = (diagramType: string): boolean =>
+  diagramType === "stateDiagram" || diagramType === "state";
 
 /**
  * Live browser rendering pipeline:
  * 1. Parses Mermaid via mermaid.js (`prepareMermaid`).
- * 2. Uses curated Arc Sequence engine when diagramType === "sequence".
- * 3. Always falls back to themed mermaid.js rendering for all other diagram types.
+ * 2. Renders Sequence, Flowchart, State, and ER diagrams through the curated Arc engines.
+ * 3. Automatically falls back to themed mermaid.js rendering whenever a diagram type is not
+ *    curated or a curated normalizer/layout declines.
  */
 export const renderLiveDiagram = (
   source: string,
@@ -88,6 +141,8 @@ export const renderLiveDiagram = (
   Effect.gen(function* () {
     const theme = resolveThemeSync(options.theme, options.mode);
     const prepared = yield* prepareMermaid(source);
+    const showLegend = options.showLegend ?? prepared.annotations.legend;
+    let fallbackReason: string | undefined;
 
     if (prepared.diagramType === "sequence") {
       const normalized = yield* Effect.result(
@@ -95,18 +150,28 @@ export const renderLiveDiagram = (
       );
       if (normalized._tag === "Success") {
         const model = normalized.success;
-        const layout = layoutSequenceDiagram(model, { showLegend: options.showLegend });
-        const svg = yield* renderSequenceSvgString({
+        const layout = layoutSequenceDiagram(model, { showLegend });
+        const view = sequenceCuratedView({
           model,
           layout,
           theme,
           dots: options.dots,
           mermaidSource: prepared.source,
         });
+        const svg = yield* renderCuratedSvgString({
+          view,
+          engine: "curated-sequence",
+          title: model.title,
+          description: model.description,
+          mermaidSource: prepared.source,
+        });
         return {
           kind: "sequence",
+          engine: "curated-sequence",
           diagramType: prepared.diagramType,
           renderer: "curated",
+          title: model.title,
+          eyebrow: model.eyebrow,
           theme,
           model,
           layout,
@@ -116,43 +181,121 @@ export const renderLiveDiagram = (
           warnings: prepared.warnings,
         } satisfies RenderedSequenceResult;
       }
+      fallbackReason = normalized.failure.reason;
     }
 
-    if (
-      prepared.diagramType === "flowchart" ||
-      prepared.diagramType === "flowchart-v2" ||
-      prepared.diagramType === "flowchart-elk" ||
-      prepared.diagramType === "state" ||
-      prepared.diagramType === "stateDiagram"
-    ) {
-      const graphModel = parseGraphModel(source, prepared.annotations);
-      if (graphModel !== undefined) {
-        const graphLayout = layoutGraphDiagram(graphModel);
-        const svg = renderGraphSvgString({
-          model: graphModel,
-          layout: graphLayout,
-          theme,
-          dots: options.dots,
-          mermaidSource: prepared.source,
-        });
-        return {
-          kind: "graph",
-          diagramType: prepared.diagramType,
-          renderer: "curated",
-          theme,
-          model: graphModel,
-          layout: graphLayout,
-          svg,
-          width: graphLayout.width,
-          height: graphLayout.height,
-          warnings: prepared.warnings,
-        } satisfies RenderedGraphResult;
+    if (isFlowchartType(prepared.diagramType) || isStateType(prepared.diagramType)) {
+      const isState = isStateType(prepared.diagramType);
+      const engine: Extract<CuratedEngine, "curated-flowchart" | "curated-state"> = isState
+        ? "curated-state"
+        : "curated-flowchart";
+      const normalize = isState ? normalizeStateModel : normalizeFlowchartModel;
+
+      const attempt = yield* Effect.result(
+        Effect.gen(function* () {
+          const model = yield* normalize(prepared.model, prepared.annotations);
+          const warnings = [...model.warnings];
+          const layoutOptions = { showLegend };
+          const layout = yield* layoutFlowchart(model, layoutOptions).pipe(
+            Effect.catch((cause) => {
+              if (model.bands === undefined) return Effect.fail(cause);
+              warnings.push(`drew the diagram without its bands: ${cause.reason}`);
+              return layoutFlowchart({ ...model, bands: undefined }, layoutOptions);
+            }),
+          );
+          const view = flowchartCuratedView({
+            model,
+            layout,
+            theme,
+            dots: options.dots,
+          });
+          const svg = yield* renderCuratedSvgString({
+            view,
+            engine,
+            title: model.title,
+            description: model.description,
+            mermaidSource: prepared.source,
+          });
+          return {
+            kind: "flowchart",
+            engine,
+            diagramType: prepared.diagramType,
+            renderer: "curated",
+            title: model.title,
+            eyebrow: model.eyebrow,
+            theme,
+            model,
+            layout,
+            svg,
+            width: layout.width,
+            height: layout.height,
+            warnings: [...prepared.warnings, ...warnings],
+          } satisfies RenderedFlowchartResult;
+        }),
+      );
+
+      if (attempt._tag === "Success") {
+        return attempt.success;
+      }
+      if (attempt.failure._tag === "CuratedRenderUnsupportedError") {
+        fallbackReason = attempt.failure.reason;
+      } else {
+        return yield* Effect.fail(attempt.failure);
+      }
+    }
+
+    if (prepared.diagramType === "er") {
+      const attempt = yield* Effect.result(
+        Effect.gen(function* () {
+          const model = yield* normalizeErModel(prepared.model, prepared.annotations);
+          const layout = yield* layoutErDiagram(model, { showLegend });
+          const view = erCuratedView({
+            model,
+            layout,
+            theme,
+            dots: options.dots,
+          });
+          const svg = yield* renderCuratedSvgString({
+            view,
+            engine: "curated-er",
+            title: model.title,
+            description: model.description,
+            mermaidSource: prepared.source,
+          });
+          return {
+            kind: "er",
+            engine: "curated-er",
+            diagramType: prepared.diagramType,
+            renderer: "curated",
+            title: model.title,
+            eyebrow: model.eyebrow,
+            theme,
+            model,
+            layout,
+            svg,
+            width: layout.width,
+            height: layout.height,
+            warnings: [...prepared.warnings, ...model.warnings],
+          } satisfies RenderedErResult;
+        }),
+      );
+
+      if (attempt._tag === "Success") {
+        return attempt.success;
+      }
+      if (attempt.failure._tag === "CuratedRenderUnsupportedError") {
+        fallbackReason = attempt.failure.reason;
+      } else {
+        return yield* Effect.fail(attempt.failure);
       }
     }
 
     const fallback = yield* renderMermaidFallback(source, theme, "arc-web-fallback");
+    const title = prepared.annotations.title ?? `Arc ${fallback.diagramType} diagram`;
+    const eyebrow =
+      prepared.annotations.eyebrow ?? `${theme.label.toUpperCase()} · ${fallback.diagramType.toUpperCase()}`;
     const enrichedFallbackSvg = enrichSvgAccessibilityAndSource(fallback.svg, {
-      title: prepared.annotations.title ?? `Arc ${fallback.diagramType} diagram`,
+      title,
       description: `Rendered ${fallback.diagramType} diagram`,
       mermaidSource: prepared.source,
       engine: "mermaid-fallback",
@@ -160,8 +303,12 @@ export const renderLiveDiagram = (
 
     return {
       kind: "fallback",
+      engine: "mermaid-fallback",
       diagramType: fallback.diagramType,
       renderer: "mermaid-fallback",
+      ...(fallbackReason !== undefined ? { fallbackReason } : {}),
+      title,
+      eyebrow,
       theme,
       svg: enrichedFallbackSvg,
       width: fallback.width,
@@ -181,7 +328,7 @@ export interface ExportArtifacts {
 
 /**
  * Builds full export payloads (static SVG, auto dark/light SVG, drawio.svg, standalone HTML)
- * from the active Mermaid source and rendered diagram.
+ * from the active Mermaid source and rendered diagram using curated builders whenever available.
  */
 export const buildExportArtifacts = (
   source: string,
@@ -191,9 +338,10 @@ export const buildExportArtifacts = (
   Effect.gen(function* () {
     const lightTheme = resolveThemeSync(options.theme, "light");
     const darkTheme = resolveThemeSync(options.theme, "dark");
+    const htmlTheme = resolveThemeSync(options.theme, options.mode, "web");
 
     if (rendered.kind === "sequence") {
-      const autoSvg = yield* renderSequenceSvgString({
+      const autoView = sequenceCuratedView({
         model: rendered.model,
         layout: rendered.layout,
         theme: lightTheme,
@@ -201,22 +349,31 @@ export const buildExportArtifacts = (
         dots: options.dots,
         mermaidSource: source,
       });
+      const autoSvg = yield* renderCuratedSvgString({
+        view: autoView,
+        engine: "curated-sequence",
+        title: rendered.model.title,
+        description: rendered.model.description,
+        mermaidSource: source,
+        adaptiveDarkTheme: darkTheme,
+      });
       const mxfile = buildSequenceMxFile(rendered.model, rendered.layout, rendered.theme);
       const drawioSvg = yield* embedDrawioContent(rendered.svg, mxfile);
+      const htmlView = sequenceCuratedView({
+        model: rendered.model,
+        layout: rendered.layout,
+        theme: htmlTheme,
+        dots: options.dots,
+        mermaidSource: source,
+      });
       const html = yield* renderDiagramHtml({
-        title: rendered.model.title ?? "Arc Sequence Diagram",
-        eyebrow: `${rendered.theme.label.toUpperCase()} · SEQUENCE`,
-        theme: rendered.theme,
+        title: rendered.model.title,
+        eyebrow: rendered.model.eyebrow,
+        theme: htmlTheme,
         framed: true,
         engine: "curated-sequence",
         mermaidSource: source,
-        curatedSequence: {
-          model: rendered.model,
-          layout: rendered.layout,
-          theme: rendered.theme,
-          dots: options.dots,
-          mermaidSource: source,
-        },
+        curated: htmlView,
       });
 
       return {
@@ -229,31 +386,82 @@ export const buildExportArtifacts = (
       };
     }
 
-    if (rendered.kind === "graph") {
-      const autoSvg = renderGraphSvgString({
+    if (rendered.kind === "flowchart") {
+      const autoView = flowchartCuratedView({
         model: rendered.model,
         layout: rendered.layout,
         theme: lightTheme,
         adaptiveDarkTheme: darkTheme,
         dots: options.dots,
-        mermaidSource: source,
       });
-      const mxfile = buildFallbackMxFile({
+      const autoSvg = yield* renderCuratedSvgString({
+        view: autoView,
+        engine: rendered.engine,
         title: rendered.model.title,
-        width: rendered.width,
-        height: rendered.height,
+        description: rendered.model.description,
         mermaidSource: source,
-        theme: rendered.theme,
+        adaptiveDarkTheme: darkTheme,
       });
+      const mxfile = buildFlowchartMxFile(rendered.model, rendered.layout, rendered.theme);
       const drawioSvg = yield* embedDrawioContent(rendered.svg, mxfile);
+      const htmlView = flowchartCuratedView({
+        model: rendered.model,
+        layout: rendered.layout,
+        theme: htmlTheme,
+        dots: options.dots,
+      });
       const html = yield* renderDiagramHtml({
         title: rendered.model.title,
-        eyebrow: `${rendered.theme.label.toUpperCase()} · ${rendered.model.kind.toUpperCase()}`,
-        theme: rendered.theme,
+        eyebrow: rendered.model.eyebrow,
+        theme: htmlTheme,
         framed: true,
-        engine: "mermaid-fallback",
+        engine: rendered.engine,
         mermaidSource: source,
-        fallbackSvg: rendered.svg,
+        curated: htmlView,
+      });
+
+      return {
+        svg: rendered.svg,
+        autoSvg,
+        drawioSvg,
+        html,
+        width: rendered.width,
+        height: rendered.height,
+      };
+    }
+
+    if (rendered.kind === "er") {
+      const autoView = erCuratedView({
+        model: rendered.model,
+        layout: rendered.layout,
+        theme: lightTheme,
+        adaptiveDarkTheme: darkTheme,
+        dots: options.dots,
+      });
+      const autoSvg = yield* renderCuratedSvgString({
+        view: autoView,
+        engine: "curated-er",
+        title: rendered.model.title,
+        description: rendered.model.description,
+        mermaidSource: source,
+        adaptiveDarkTheme: darkTheme,
+      });
+      const mxfile = buildErMxFile(rendered.model, rendered.layout, rendered.theme);
+      const drawioSvg = yield* embedDrawioContent(rendered.svg, mxfile);
+      const htmlView = erCuratedView({
+        model: rendered.model,
+        layout: rendered.layout,
+        theme: htmlTheme,
+        dots: options.dots,
+      });
+      const html = yield* renderDiagramHtml({
+        title: rendered.model.title,
+        eyebrow: rendered.model.eyebrow,
+        theme: htmlTheme,
+        framed: true,
+        engine: "curated-er",
+        mermaidSource: source,
+        curated: htmlView,
       });
 
       return {
@@ -268,7 +476,7 @@ export const buildExportArtifacts = (
 
     const lightFallback = yield* renderMermaidFallback(source, lightTheme, "arc-export-auto");
     const autoSvg = enrichSvgAccessibilityAndSource(lightFallback.svg, {
-      title: `Arc ${rendered.diagramType} diagram`,
+      title: rendered.title,
       description: `Adaptive light/dark ${rendered.diagramType} diagram`,
       mermaidSource: source,
       engine: "mermaid-fallback",
@@ -276,7 +484,7 @@ export const buildExportArtifacts = (
     });
 
     const mxfile = buildFallbackMxFile({
-      title: `Arc ${rendered.diagramType} diagram`,
+      title: rendered.title,
       width: rendered.width,
       height: rendered.height,
       mermaidSource: source,
@@ -284,12 +492,13 @@ export const buildExportArtifacts = (
     });
     const drawioSvg = yield* embedDrawioContent(rendered.svg, mxfile);
     const html = yield* renderDiagramHtml({
-      title: `Arc ${rendered.diagramType} Diagram`,
-      eyebrow: `${rendered.theme.label.toUpperCase()} · ${rendered.diagramType.toUpperCase()}`,
-      theme: rendered.theme,
+      title: rendered.title,
+      eyebrow: rendered.eyebrow,
+      theme: htmlTheme,
       framed: true,
       engine: "mermaid-fallback",
       mermaidSource: source,
+      fallbackReason: rendered.fallbackReason,
       fallbackSvg: rendered.svg,
     });
 

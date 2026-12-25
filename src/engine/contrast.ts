@@ -1,5 +1,5 @@
 import { Effect } from "effect";
-import { THEMES, THEME_NAMES, type ColorMode, type PaletteTokens, type ThemeName } from "./themes.ts";
+import { ENTITY_HEADER_TINT, TERMINAL_TINT, THEMES, THEME_NAMES, type ColorMode, type PaletteTokens, type ThemeName } from "./themes.ts";
 
 export interface RgbaColor {
   readonly r: number;
@@ -57,6 +57,15 @@ export const compositeOver = (fg: RgbaColor, bg: RgbaColor): RgbaColor => {
     b: Math.round(fg.b * alpha + bg.b * (1 - alpha)),
     a: 1,
   };
+};
+
+/**
+ * The `#rrggbb` that `color` makes over `under`: draw.io styles take no alpha, so a tint is
+ * exported as what it looks like on the page.
+ */
+export const solidOver = (color: string, under: string): string => {
+  const c = compositeOver(parseColor(color), parseColor(under));
+  return `#${[c.r, c.g, c.b].map((v) => Math.round(v).toString(16).padStart(2, "0")).join("")}`;
 };
 
 const linearize = (channel: number): number => {
@@ -119,6 +128,40 @@ export const checkPaletteContrast = (
     minimum: 4.5,
     pass: focalLabelRatio >= 4.5,
   });
+
+  // Muted sublabels on a flowchart's start/end tint.
+  const muted = parseColor(tokens.muted);
+  const terminalBg = compositeOver({ ...muted, a: TERMINAL_TINT }, parseColor(tokens.paper));
+  const terminalHex = `rgb(${terminalBg.r},${terminalBg.g},${terminalBg.b})`;
+  const terminalRatio = contrastRatio(tokens.muted, terminalHex);
+  checks.push({
+    theme,
+    mode,
+    token: "muted-on-terminal-tint",
+    foreground: tokens.muted,
+    background: terminalHex,
+    ratio: terminalRatio,
+    minimum: 4.5,
+    pass: terminalRatio >= 4.5,
+  });
+
+  // An entity's card: its field types and key marks, and the tag and sublabel in its header.
+  const card = parseColor(tokens.backendFill);
+  const overCard = (tint: RgbaColor): string => {
+    const c = compositeOver(tint, card);
+    return `rgb(${c.r},${c.g},${c.b})`;
+  };
+  const cardPairs: ReadonlyArray<readonly [string, string, string]> = [
+    ["muted-on-entity-card", tokens.muted, tokens.backendFill],
+    ["soft-on-entity-card", tokens.soft, tokens.backendFill],
+    ["muted-on-entity-header", tokens.muted, overCard({ ...parseColor(tokens.ink), a: ENTITY_HEADER_TINT })],
+    ["muted-on-focal-header", tokens.muted, overCard(parseColor(tokens.accentTint))],
+    ["accent-on-focal-header", tokens.accent, overCard(parseColor(tokens.accentTint))],
+  ];
+  for (const [token, foreground, background] of cardPairs) {
+    const ratio = contrastRatio(foreground, background);
+    checks.push({ theme, mode, token, foreground, background, ratio, minimum: 4.5, pass: ratio >= 4.5 });
+  }
 
   return checks;
 };

@@ -1,11 +1,9 @@
-import { Effect } from "effect";
-import { HtmlServer } from "effect/ui/html";
-import {
-  buildSequenceDarkCss,
-  makeSequenceSvgComponent,
-  type SequenceSvgProps,
-} from "../diagrams/sequence/view.ts";
+import { Effect, Schema } from "effect";
+import { Html, HtmlServer } from "effect/ui/html";
+import type { CuratedView } from "../diagrams/shared/svg.ts";
+import type { CuratedEngine, RenderEngine } from "../engine.ts";
 import { DiagramRenderError } from "../errors.ts";
+import type { ResolvedTheme } from "../themes.ts";
 
 export const escapeXmlText = (value: string): string =>
   value
@@ -13,7 +11,7 @@ export const escapeXmlText = (value: string): string =>
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;");
 
-const sanitizeXmlComment = (value: string): string => value.replaceAll("--", "-\\-");
+const sanitizeXmlComment = (value: string): string => value.replace(/-(?=-)/g, "-\\");
 
 const stripEffectUiMarkers = (html: string): string =>
   html.replace(/<!--\[\/[^>]+-->/g, "").replace(/<!--\]\/[^>]+-->/g, "").trim();
@@ -24,7 +22,7 @@ export const enrichSvgAccessibilityAndSource = (
     readonly title: string;
     readonly description: string;
     readonly mermaidSource: string;
-    readonly engine: "curated-sequence" | "mermaid-fallback";
+    readonly engine: RenderEngine;
     readonly embeddedCss?: string | undefined;
   },
 ): string => {
@@ -44,13 +42,27 @@ export const enrichSvgAccessibilityAndSource = (
 };
 
 /**
- * Renders the Effect UI sequence SVG component to a standalone accessible SVG string.
+ * Renders a curated diagram's Effect UI view to a standalone accessible SVG string, with the
+ * Mermaid source embedded and, in `--mode auto`, the dark-mode CSS.
  */
-export const renderSequenceSvgString = (
-  props: SequenceSvgProps,
-): Effect.Effect<string, DiagramRenderError> =>
+export const renderCuratedSvgString = (params: {
+  readonly view: CuratedView;
+  readonly engine: CuratedEngine;
+  readonly title: string;
+  readonly description: string;
+  readonly mermaidSource: string;
+  readonly adaptiveDarkTheme?: ResolvedTheme | undefined;
+}): Effect.Effect<string, DiagramRenderError> =>
   Effect.gen(function* () {
-    const component = makeSequenceSvgComponent(props);
+    const component = Html.component({
+      name: params.view.componentName,
+      model: Schema.Struct({}),
+      message: Schema.Never,
+    }).make({
+      init: () => ({}),
+      update: ($) => $.model,
+      view: (h) => params.view.render(h),
+    });
     const rendered = yield* HtmlServer.renderToHtml(component, {}, { static: true }).pipe(
       Effect.catchDefect((cause) =>
         Effect.fail(
@@ -65,13 +77,13 @@ export const renderSequenceSvgString = (
 
     const svgBody = stripEffectUiMarkers(rendered.html);
     return enrichSvgAccessibilityAndSource(svgBody, {
-      title: props.model.title,
-      description: props.model.description,
-      mermaidSource: props.mermaidSource,
-      engine: "curated-sequence",
+      title: params.title,
+      description: params.description,
+      mermaidSource: params.mermaidSource,
+      engine: params.engine,
       embeddedCss:
-        props.adaptiveDarkTheme !== undefined
-          ? buildSequenceDarkCss(props.adaptiveDarkTheme)
+        params.adaptiveDarkTheme !== undefined
+          ? params.view.darkCss(params.adaptiveDarkTheme)
           : undefined,
     });
   });

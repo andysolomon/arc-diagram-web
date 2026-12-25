@@ -71,6 +71,8 @@ export interface FontStacks {
   readonly serif: string;
   readonly mono: string;
   readonly webStylesheetUrl: string | undefined;
+  /** Always false in the browser build (fonts are loaded via stylesheet or system stacks). */
+  readonly embedded: boolean;
 }
 
 export interface NodeTreatment {
@@ -98,6 +100,7 @@ export const resolveFonts = (fontSource: FontSource): FontStacks => ({
   serif: "'Newsreader', ui-serif, Georgia, 'Liberation Serif', 'Times New Roman', serif",
   mono: "'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace",
   webStylesheetUrl: fontSource === "web" ? GOOGLE_FONTS_URL : undefined,
+  embedded: false,
 });
 
 export const THEMES: Readonly<Record<ThemeName, ThemeDefinition>> = {
@@ -354,6 +357,64 @@ export const resolveTheme = (
 
 export const rgba = (rgb: readonly [number, number, number], alpha: number): string =>
   `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${alpha})`;
+
+/** Opacity of the muted tint behind a flowchart's start and end shapes. */
+export const TERMINAL_TINT = 0.08;
+
+/**
+ * A flowchart's start and end shapes (stadium, circle) when they have no role of their own: a
+ * quiet tint, so the ends of the flow read apart from its steps.
+ */
+export const terminalTreatment = (theme: ResolvedTheme): NodeTreatment => {
+  const t = theme.tokens;
+  return {
+    fill: rgba(t.mutedRgb, TERMINAL_TINT),
+    stroke: t.muted,
+    strokeDasharray: undefined,
+    tagStroke: rgba(t.mutedRgb, 0.4),
+    tagFill: t.soft,
+  };
+};
+
+/** A state in a band that the flow comes back from, set apart from the main row by its dashes. */
+export const sideTreatment = (theme: ResolvedTheme): NodeTreatment => {
+  const t = theme.tokens;
+  return {
+    fill: t.paper,
+    stroke: t.muted,
+    strokeDasharray: "4,3",
+    tagStroke: rgba(t.mutedRgb, 0.4),
+    tagFill: t.soft,
+  };
+};
+
+/** Opacity of the ink tint behind an entity's name, over the fill of its card. */
+export const ENTITY_HEADER_TINT = 0.05;
+
+export interface EntityTreatment {
+  /** The card behind the fields. */
+  readonly fill: string;
+  /** Laid over the card behind the name. */
+  readonly header: string;
+  readonly stroke: string;
+  readonly strokeDasharray: string | undefined;
+  readonly tag: string;
+}
+
+/** How an entity's card is painted. `join` is a table that only ties others together. */
+export const entityTreatment = (theme: ResolvedTheme, look: ActorRole | "join"): EntityTreatment => {
+  const t = theme.tokens;
+  const role = look === "join" ? undefined : actorTreatment(theme, look);
+  const accented = look === "focal" || look === "security";
+  return {
+    fill: look === "focal" || look === "backend" || look === "security" ? t.backendFill : t.paper,
+    header:
+      look === "focal" ? t.accentTint : rgba(accented ? t.accentRgb : t.inkRgb, ENTITY_HEADER_TINT),
+    stroke: look === "join" || look === "backend" ? t.muted : role!.stroke,
+    strokeDasharray: look === "join" ? "4,3" : role!.strokeDasharray,
+    tag: accented ? t.accent : t.muted,
+  };
+};
 
 export const actorTreatment = (theme: ResolvedTheme, role: ActorRole): NodeTreatment => {
   const t = theme.tokens;

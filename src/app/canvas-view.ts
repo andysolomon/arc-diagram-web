@@ -4,7 +4,6 @@ import type { Html } from "effect/ui/html";
 import type { SequenceArrowOp } from "../engine/bidirectional.ts";
 import { compositeOver, parseColor } from "../engine/contrast.ts";
 import {
-  estimateTextWidth,
   type LegendItem,
   type PositionedActor,
   type PositionedFragment,
@@ -12,6 +11,7 @@ import {
   type PositionedNote,
   type SequenceLayout,
 } from "../engine/diagrams/sequence/layout.ts";
+import { estimateTextWidth } from "../engine/diagrams/shared/text.ts";
 import { actorTreatment, rgba, type ResolvedTheme } from "../engine/themes.ts";
 
 export type CanvasTool = "select" | "hand" | "actor" | "arrow" | "fragment" | "note";
@@ -23,8 +23,10 @@ export type CanvasSelection =
   | { readonly _tag: "Note"; readonly noteIndex: number }
   | { readonly _tag: "Box"; readonly boxIndex: number }
   | { readonly _tag: "Fragment"; readonly fragmentIndex: number }
-  | { readonly _tag: "GraphNode"; readonly nodeId: string }
-  | { readonly _tag: "GraphEdge"; readonly edgeIndex: number };
+  | { readonly _tag: "FlowNode"; readonly nodeId: string }
+  | { readonly _tag: "FlowEdge"; readonly edgeIndex: number }
+  | { readonly _tag: "ErEntity"; readonly entityId: string }
+  | { readonly _tag: "ErRelationship"; readonly relationshipIndex: number };
 
 export interface ArrowDraftState {
   readonly fromActorId: string;
@@ -74,20 +76,6 @@ export type ActiveCanvasDrag =
       readonly width: number;
       readonly height: number;
       readonly memberIds: ReadonlyArray<string>;
-    }
-  | {
-      readonly _tag: "GraphNode";
-      readonly nodeId: string;
-      readonly x: number;
-      readonly y: number;
-    }
-  | {
-      readonly _tag: "GraphEdgeEndpoint";
-      readonly edgeIndex: number;
-      readonly end: "from" | "to";
-      readonly svgX: number;
-      readonly svgY: number;
-      readonly snapNodeId: string | undefined;
     };
 
 export interface SequenceCanvasCallbacks<Msg> {
@@ -973,6 +961,7 @@ export const renderInteractiveSequenceCanvas = <Msg>(
       viewBox: `0 0 ${layout.width} ${layout.height}`,
       role: "img",
       "aria-label": "Interactive Arc Sequence Diagram",
+      "data-canvas-kind": "sequence",
     })
     .children(
       renderMarkers(h, theme),

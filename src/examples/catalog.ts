@@ -4,6 +4,7 @@ export interface DiagramExample {
   readonly id: string;
   readonly name: string;
   readonly typeLabel: string;
+  readonly curated: boolean;
   readonly interactive: boolean;
   readonly description: string;
   readonly recommendedTheme?: ThemeName | undefined;
@@ -12,14 +13,15 @@ export interface DiagramExample {
 
 /**
  * Curated examples spanning 12 Mermaid diagram types.
- * Sequence diagrams use the curated interactive Arc renderer; all other types
- * render live through themed mermaid.js fallback.
+ * Sequence, Flowchart, State, and ER diagrams render through the curated Arc engines;
+ * all other diagram types render live through themed mermaid.js fallback.
  */
 export const DIAGRAM_EXAMPLES: ReadonlyArray<DiagramExample> = [
   {
     id: "webhook-delivery",
     name: "Webhook delivery",
     typeLabel: "Sequence",
+    curated: true,
     interactive: true,
     description: "Interactive sequence with focal actor, HMAC verify, and async fan-out",
     source: `sequenceDiagram
@@ -52,6 +54,7 @@ export const DIAGRAM_EXAMPLES: ReadonlyArray<DiagramExample> = [
     id: "commerce-checkout",
     name: "Commerce checkout",
     typeLabel: "Sequence",
+    curated: true,
     interactive: true,
     recommendedTheme: "cobalt",
     description: "Boxed Commerce Core, autonumber, retry loop, multi-actor note, and legend",
@@ -87,6 +90,7 @@ export const DIAGRAM_EXAMPLES: ReadonlyArray<DiagramExample> = [
     id: "oauth-refresh",
     name: "OAuth token refresh",
     typeLabel: "Sequence",
+    curated: true,
     interactive: true,
     description: "Branching alt/else guard for refresh token rotation",
     source: `sequenceDiagram
@@ -122,6 +126,7 @@ export const DIAGRAM_EXAMPLES: ReadonlyArray<DiagramExample> = [
     id: "checkout-retry",
     name: "Checkout idempotency",
     typeLabel: "Sequence",
+    curated: true,
     interactive: true,
     description: "Grouped services, autonumbering, and idempotency notes",
     source: `sequenceDiagram
@@ -152,49 +157,107 @@ export const DIAGRAM_EXAMPLES: ReadonlyArray<DiagramExample> = [
     id: "flowchart-ingest",
     name: "Event ingest & DLQ",
     typeLabel: "Flowchart",
+    curated: true,
     interactive: true,
-    description: "Flowchart with decision gates, retries, and dead-letter queue",
+    description: "Curated ELK flowchart with subgraph, focal highlights, shapes, and DLQ",
     source: `flowchart LR
-  Client([Webhook Producer]) --> Edge[Edge Gateway]
-  Edge --> Verify{Valid HMAC?}
-  Verify -- No --> Reject[401 Unauthorized]
-  Verify -- Yes --> Bus[(Event Bus)]
-  Bus --> Worker[Consumer Pool]
-  Worker --> Result{Processed?}
-  Result -- OK --> Metrics[(ClickHouse)]
-  Result -- Retryable --> Backoff[Exponential Backoff]
-  Backoff --> Bus
-  Result -- Poison --> DLQ[(Dead Letter Queue)]
+  %% @arc title: Event ingest pipeline
+  %% @arc eyebrow: Flowchart · Ingest
+  %% @arc node API role=input tag=API
+  %% @arc node Q tag=QUEUE
+  %% @arc focal-node: Validate
+  %% @arc focal-edge: Validate->Store
+  API([Public API<br/>POST /v1/events]) --> Q[[Event queue<br/>at-least-once]]
+  subgraph core [Core service]
+    Q --> Validate{Valid<br/>schema?}
+    Validate -->|yes| Store[(Events DB<br/>Postgres)]
+    Validate -.->|no| DLQ[Dead letters]
+  end
+  Store ==> Done((Indexed))
+  DLQ --x Alert{{Page on-call}}
 `,
   },
   {
     id: "state-deployment",
-    name: "Deploy pipeline state",
+    name: "Order lifecycle state",
     typeLabel: "State",
+    curated: true,
     interactive: true,
-    description: "State machine for canary rollout and automated rollback",
+    description: "Curated state machine with composite state, choice gate, focal highlight, and note",
     source: `stateDiagram-v2
-  [*] --> Queued
-  Queued --> Building: trigger_ci
-  Building --> Canary: artifact_signed
-  Building --> Failed: build_error
-  Canary --> Promoting: slo_healthy
-  Canary --> RollingBack: error_budget_burn
-  Promoting --> Live: traffic_100pct
-  RollingBack --> RolledBack: previous_version_restored
-  Live --> [*]
-  Failed --> [*]
-  RolledBack --> [*]
+  %% @arc title: Order lifecycle
+  %% @arc focal-node: Paid
+  %% @arc focal-edge: Paid->Fulfil
+  [*] --> Cart
+  Cart --> Pending : checkout
+  Pending --> Paid : payment captured
+  Pending --> Cart : card declined
+  state "Fulfilment" as Fulfil {
+    [*] --> Picking
+    Picking --> Packed : all items found
+    Packed --> Shipped : courier scan
+    Shipped --> [*]
+  }
+  Paid --> Fulfil
+  state refund <<choice>>
+  Fulfil --> refund : return requested
+  refund --> Refunded : within 30 days
+  refund --> Closed : too late
+  Fulfil --> Closed : delivered
+  Refunded --> Closed
+  Closed --> [*]
+  Paid : Paid
+  Paid : funds held
+  note right of Pending
+    Expires after 30 minutes
+  end note
+`,
+  },
+  {
+    id: "state-ticket-bands",
+    name: "Support ticket bands",
+    typeLabel: "State",
+    curated: true,
+    interactive: true,
+    recommendedTheme: "cobalt",
+    description: "Curated LR state flow with above/below bands for waits and terminal outcomes",
+    source: `stateDiagram-v2
+  %% @arc title: Support ticket
+  %% @arc focal-node: Resolved
+  %% @arc band above "Waiting on others": NeedsInfo, Escalated
+  %% @arc band below "Closed": Duplicate, Declined, Closed
+  direction LR
+  [*] --> New
+  New --> Triaged : triage
+  Triaged --> Assigned : assign
+  Assigned --> InProgress : start
+  InProgress --> Resolved : fix
+  Resolved --> Closed : confirmed
+  New --> Duplicate : same as another
+  Triaged --> Declined : out of scope
+  Assigned --> NeedsInfo : question
+  NeedsInfo --> Assigned : answered
+  InProgress --> Escalated : needs the vendor
+  Escalated --> InProgress : patched
+  Resolved --> InProgress : reopened
+  NeedsInfo : Needs info
+  InProgress : In progress
 `,
   },
   {
     id: "er-billing",
     name: "Multi-tenant billing",
     typeLabel: "ER Diagram",
-    interactive: false,
-    description: "Entity-relationship schema for workspaces, subscriptions, and invoices",
+    curated: true,
+    interactive: true,
+    description: "Curated ER schema with PK/FK/UK ports, join table, and focal highlights",
     source: `erDiagram
-  WORKSPACE ||--o{ MEMBER : has
+  %% @arc title: Multi-tenant billing
+  %% @arc focal-node: SUBSCRIPTION
+  %% @arc focal-edge: WORKSPACE->SUBSCRIPTION
+  %% @arc node PLAN role=external tag=CATALOG
+  WORKSPACE ||--o{ MEMBERSHIP : has
+  USER ||--o{ MEMBERSHIP : joins
   WORKSPACE ||--o{ SUBSCRIPTION : owns
   PLAN ||--o{ SUBSCRIPTION : defines
   SUBSCRIPTION ||--o{ INVOICE : generates
@@ -202,18 +265,100 @@ export const DIAGRAM_EXAMPLES: ReadonlyArray<DiagramExample> = [
 
   WORKSPACE {
     uuid id PK
-    string slug UK
+    text slug UK
     timestamp created_at
+  }
+  USER {
+    uuid id PK
+    text email UK
+    text name
+  }
+  MEMBERSHIP {
+    uuid workspace_id PK, FK
+    uuid user_id PK, FK
+    enum role
+  }
+  PLAN {
+    uuid id PK
+    text code UK
+    integer monthly_cents
   }
   SUBSCRIPTION {
     uuid id PK
-    string status
-    timestamp current_period_end
+    uuid workspace_id FK
+    uuid plan_id FK
+    enum status
+    timestamp period_end
   }
   INVOICE {
     uuid id PK
-    int amount_cents
-    string currency
+    uuid subscription_id FK
+    integer amount_cents
+    text currency
+  }
+  LINE_ITEM {
+    uuid id PK
+    uuid invoice_id FK
+    text description
+    integer total_cents
+  }
+`,
+  },
+  {
+    id: "er-shop-orders",
+    name: "Shop orders schema",
+    typeLabel: "ER Diagram",
+    curated: true,
+    interactive: true,
+    recommendedTheme: "chalk",
+    description: "Curated ER diagram with field-level FK routing, comments, and dashed links",
+    source: `erDiagram
+  %% @arc title: Shop orders
+  %% @arc focal-node: ORDER
+  %% @arc focal-edge: CUSTOMER->ORDER
+  CUSTOMER ||--o{ ORDER : places
+  ORDER ||--|{ ORDER_ITEM : contains
+  PRODUCT ||--o{ ORDER_ITEM : "sold as"
+  CUSTOMER ||..o{ ADDRESS : saves
+  ADDRESS |o..o{ ORDER : "ships to"
+  ORDER ||--o| PAYMENT : "paid by"
+  CUSTOMER {
+    uuid id PK
+    text email UK
+    text name
+    timestamp created_at
+  }
+  ORDER {
+    uuid id PK
+    uuid customer_id FK
+    uuid address_id FK "Empty for pickup"
+    enum status
+    integer total_cents
+    timestamp placed_at
+  }
+  ORDER_ITEM {
+    uuid order_id PK, FK
+    uuid product_id PK, FK
+    integer quantity
+    integer unit_cents
+  }
+  PRODUCT {
+    uuid id PK
+    text sku UK
+    text name
+    integer price_cents
+  }
+  ADDRESS {
+    uuid id PK
+    uuid customer_id FK
+    text street
+    text city
+  }
+  PAYMENT {
+    uuid id PK
+    uuid order_id FK, UK
+    enum method
+    timestamp paid_at
   }
 `,
   },
@@ -221,6 +366,7 @@ export const DIAGRAM_EXAMPLES: ReadonlyArray<DiagramExample> = [
     id: "class-renderer",
     name: "Renderer pipeline",
     typeLabel: "Class",
+    curated: false,
     interactive: false,
     description: "Class hierarchy for parser, layout, and exporters",
     source: `classDiagram
@@ -254,6 +400,7 @@ export const DIAGRAM_EXAMPLES: ReadonlyArray<DiagramExample> = [
     id: "git-release",
     name: "Release branch flow",
     typeLabel: "Git Graph",
+    curated: false,
     interactive: false,
     description: "Git branching model with feature work and hotfix merge",
     source: `gitGraph
@@ -277,6 +424,7 @@ export const DIAGRAM_EXAMPLES: ReadonlyArray<DiagramExample> = [
     id: "gantt-launch",
     name: "Launch schedule",
     typeLabel: "Gantt",
+    curated: false,
     interactive: false,
     description: "Milestone roadmap across parser, canvas, and deployment",
     source: `gantt
@@ -297,6 +445,7 @@ export const DIAGRAM_EXAMPLES: ReadonlyArray<DiagramExample> = [
     id: "timeline-incident",
     name: "Incident timeline",
     typeLabel: "Timeline",
+    curated: false,
     interactive: false,
     description: "Chronological response from alert through postmortem",
     source: `timeline
@@ -312,6 +461,7 @@ export const DIAGRAM_EXAMPLES: ReadonlyArray<DiagramExample> = [
     id: "journey-onboarding",
     name: "First diagram journey",
     typeLabel: "User Journey",
+    curated: false,
     interactive: false,
     description: "User steps from opening canvas to exporting a diagram",
     source: `journey
@@ -330,6 +480,7 @@ export const DIAGRAM_EXAMPLES: ReadonlyArray<DiagramExample> = [
     id: "mindmap-architecture",
     name: "Platform capabilities",
     typeLabel: "Mindmap",
+    curated: false,
     interactive: false,
     description: "Structured overview of themes, editors, and export targets",
     source: `mindmap
@@ -355,6 +506,7 @@ export const DIAGRAM_EXAMPLES: ReadonlyArray<DiagramExample> = [
     id: "pie-traffic",
     name: "Export format share",
     typeLabel: "Pie",
+    curated: false,
     interactive: false,
     description: "Proportional breakdown of diagram export formats",
     source: `pie showData
@@ -369,6 +521,7 @@ export const DIAGRAM_EXAMPLES: ReadonlyArray<DiagramExample> = [
     id: "quadrant-tools",
     name: "Diagramming landscape",
     typeLabel: "Quadrant",
+    curated: false,
     interactive: false,
     description: "2x2 quadrant comparing code fidelity against visual polish",
     source: `quadrantChart

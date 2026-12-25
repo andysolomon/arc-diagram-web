@@ -172,6 +172,9 @@ const resolveMermaidCssVars = (svg: string, theme: ResolvedTheme): string => {
     "--_feb": t.paper2,
     "--_fel": t.ink,
     "--_et": t.muted,
+    "--_cw": "1px",
+    "--_ceb": t.paper,
+    "--_cel": t.ink,
 
     // State Diagram
     "--_sbg": t.backendFill,
@@ -179,6 +182,14 @@ const resolveMermaidCssVars = (svg: string, theme: ResolvedTheme): string => {
     "--_seb": t.paper2,
     "--_tlc": t.ink,
     "--_trc": t.muted,
+    "--_ctb": t.paper2,
+    "--_cbg": t.paper,
+    "--_ctc": t.ink,
+
+    // Notes, wherever a diagram has them
+    "--_nk": t.paper2,
+    "--_no": t.ruleSolid,
+    "--_nx": t.ink,
 
     // ER Diagram
     "--_ro": t.paper2,
@@ -213,6 +224,9 @@ const resolveMermaidCssVars = (svg: string, theme: ResolvedTheme): string => {
     "--_gtt": t.ink,
     "--_gtx": t.ink,
     "--_gdl": t.accent,
+    "--_gcb": accentSoft,
+    "--_gco": t.accent,
+    "--_gct": t.ink,
 
     // User Journey
     "--_jf0": t.backendFill,
@@ -262,6 +276,24 @@ const resolveMermaidCssVars = (svg: string, theme: ResolvedTheme): string => {
     "--_noteb": t.paper2,
     "--_notes": t.ruleSolid,
     "--_notet": t.ink,
+    "--_ar": t.ink,
+    "--_alc": t.muted,
+    "--_lbr": t.ruleSolid,
+    "--_lbb": t.paper,
+    "--_ltc": t.muted,
+    "--_lpt": t.muted,
+    "--_stc": t.ink,
+    "--_sc": t.muted,
+
+    // Requirement diagram
+    "--_rqrc": t.muted,
+    "--_rqw": "1px",
+    "--_rqlb": t.paper,
+    "--_rqlc": t.ink,
+    "--_rqt": t.ink,
+    "--_rqb": t.backendFill,
+    "--_rqc": t.muted,
+    "--_rqs": "1.3px",
   };
 
   // Extract concrete fallback values declared in Mermaid's root style="--_x:var(--mermaid-y, #hex)"
@@ -306,9 +338,19 @@ export const buildMermaidFallbackDarkCss = (darkTheme: ResolvedTheme): string =>
   return `@media (prefers-color-scheme: dark) {
   .arc-fallback-bg { fill: ${t.paper}; }
   .edgePaths, .edge path { stroke: ${t.muted}; }
-  .edge path.marker { fill: ${t.muted}; stroke: none; }
+  .edge path.marker, .transition path.marker { fill: ${t.muted}; stroke: none; }
+  .edge path.marker[fill="none"] { fill: none; stroke: ${t.muted}; }
+  .clusters rect { fill: ${t.paper2}; stroke: ${t.ruleSolid}; }
+  .clusters .statediagram-cluster rect { fill: ${t.paper2}; stroke: ${t.muted}; }
+  .clusters .statediagram-cluster rect.inner { fill: ${t.paper}; }
+  .clusters .statediagram-cluster rect.region { fill: none; stroke: none; }
+  .clusters line { stroke: ${t.muted}; }
+  .clusters text { fill: ${t.ink}; }
   .nodes rect, .nodes polygon, .nodes circle, .nodes ellipse, .nodes path { fill: ${t.backendFill}; stroke: ${t.muted}; }
   .nodes text { fill: ${t.ink}; }
+  .nodes line { stroke: ${t.muted}; }
+  .nodes .state-start, .nodes .end-state-inner, .nodes .fork-join { fill: ${t.muted}; stroke: ${t.muted}; }
+  .nodes .note rect, .nodes .statediagram-note rect { fill: ${t.paper2}; stroke: ${t.ruleSolid}; }
   .edgeLabel rect { fill: ${t.paper2}; stroke: ${t.muted}; }
   .edgeLabel text { fill: ${t.ink}; }
 }`;

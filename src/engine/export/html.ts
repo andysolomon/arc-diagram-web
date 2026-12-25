@@ -1,11 +1,8 @@
 import { Effect, Schema } from "effect";
 import { Head } from "effect/ui";
 import { Html, HtmlHead, HtmlServer } from "effect/ui/html";
-import {
-  buildSequenceDarkCss,
-  renderSequenceSvgView,
-  type SequenceSvgProps,
-} from "../diagrams/sequence/view.ts";
+import type { CuratedView } from "../diagrams/shared/svg.ts";
+import type { RenderEngine } from "../engine.ts";
 import { DiagramRenderError } from "../errors.ts";
 import { buildMermaidFallbackDarkCss } from "../parser/mermaid.ts";
 import type { ResolvedTheme } from "../themes.ts";
@@ -16,10 +13,11 @@ export interface HtmlPageParams {
   readonly theme: ResolvedTheme;
   readonly adaptiveDarkTheme?: ResolvedTheme | undefined;
   readonly framed: boolean;
-  readonly engine: "curated-sequence" | "mermaid-fallback";
+  readonly engine: RenderEngine;
   readonly mermaidSource: string;
   readonly fallbackReason?: string | undefined;
-  readonly curatedSequence?: SequenceSvgProps | undefined;
+  /** The curated view to inline. Leave it out for a fallback page, which inlines `fallbackSvg`. */
+  readonly curated?: CuratedView | undefined;
   readonly fallbackSvg?: string | undefined;
 }
 
@@ -27,14 +25,14 @@ const buildPageCss = (
   theme: ResolvedTheme,
   framed: boolean,
   adaptiveDarkTheme: ResolvedTheme | undefined,
-  engine: "curated-sequence" | "mermaid-fallback",
+  curated: CuratedView | undefined,
 ): string => {
   const t = theme.tokens;
   const darkVars =
     adaptiveDarkTheme !== undefined
       ? `\n@media (prefers-color-scheme: dark) {\n  :root {\n    --arc-paper: ${adaptiveDarkTheme.tokens.paper};\n    --arc-paper-2: ${adaptiveDarkTheme.tokens.paper2};\n    --arc-ink: ${adaptiveDarkTheme.tokens.ink};\n    --arc-muted: ${adaptiveDarkTheme.tokens.muted};\n    --arc-soft: ${adaptiveDarkTheme.tokens.soft};\n    --arc-rule: ${adaptiveDarkTheme.tokens.rule};\n    --arc-rule-solid: ${adaptiveDarkTheme.tokens.ruleSolid};\n    --arc-accent: ${adaptiveDarkTheme.tokens.accent};\n    --arc-link: ${adaptiveDarkTheme.tokens.link};\n  }\n}\n${
-          engine === "curated-sequence"
-            ? buildSequenceDarkCss(adaptiveDarkTheme)
+          curated !== undefined
+            ? curated.darkCss(adaptiveDarkTheme)
             : buildMermaidFallbackDarkCss(adaptiveDarkTheme)
         }`
       : "";
@@ -149,13 +147,13 @@ const makeDiagramPageComponent = (params: HtmlPageParams) =>
           ]
         : []),
       HtmlHead.style(
-        buildPageCss(params.theme, params.framed, params.adaptiveDarkTheme, params.engine),
+        buildPageCss(params.theme, params.framed, params.adaptiveDarkTheme, params.curated),
       ),
     ],
     view: (h) => {
       const modeLabel = params.adaptiveDarkTheme !== undefined ? "auto" : params.theme.mode;
       const engineLabel =
-        params.engine === "curated-sequence"
+        params.engine !== "mermaid-fallback"
           ? `Mermaid source · curated (${params.theme.name} / ${modeLabel})`
           : `Mermaid source · mermaid fallback${params.fallbackReason !== undefined ? ` (${params.fallbackReason})` : ""}`;
 
@@ -163,8 +161,8 @@ const makeDiagramPageComponent = (params: HtmlPageParams) =>
         h.p.class("arc-eyebrow").children(params.eyebrow),
         h.h1.class("arc-title").children(params.title),
         h.div.class("arc-canvas").children(
-          params.curatedSequence !== undefined
-            ? renderSequenceSvgView(h, params.curatedSequence)
+          params.curated !== undefined
+            ? params.curated.render(h)
             : h.div.class("arc-fallback-slot").children(FALLBACK_SVG_PLACEHOLDER),
         ),
         h.footer.class("arc-footer").children(
@@ -202,7 +200,7 @@ export const renderDiagramHtml = (
     );
 
     let bodyHtml = stripEffectUiComments(rendered.html);
-    if (params.curatedSequence === undefined && params.fallbackSvg !== undefined) {
+    if (params.curated === undefined && params.fallbackSvg !== undefined) {
       bodyHtml = bodyHtml.replace(
         `<div class="arc-fallback-slot">${FALLBACK_SVG_PLACEHOLDER}</div>`,
         params.fallbackSvg,

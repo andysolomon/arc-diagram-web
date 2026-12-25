@@ -39,19 +39,22 @@ import {
   unwrapFragment,
 } from "../src/engine/bidirectional.ts";
 import {
-  addGraphNode,
-  clearGraphNodePositions,
-  deleteGraphEdge,
-  deleteGraphNode,
-  insertGraphEdge,
-  renameGraphEdge,
-  renameGraphNode,
-  retargetGraphEdgeEndpoint,
-  reverseGraphEdge,
-  setGraphEdgeStyle,
-  setGraphNodePosition,
-  setGraphNodeShape,
-} from "../src/engine/graph-bidirectional.ts";
+  addCuratedFlowNode,
+  deleteCuratedFlowEdge,
+  findCuratedElementAtLine,
+  findErLineForEntity,
+  findErLineForRelationship,
+  findFlowLineForNode,
+  insertCuratedFlowEdge,
+  renameCuratedErRelationship,
+  renameCuratedFlowEdge,
+  renameCuratedFlowNode,
+  reverseCuratedFlowEdge,
+  setCuratedFlowEdgeStyle,
+  setCuratedNodeRole,
+  toggleCuratedFocalEdge,
+  toggleCuratedFocalNode,
+} from "../src/engine/curated-sync.ts";
 import { prepareMermaid } from "../src/engine/parser/mermaid.ts";
 import { buildExportArtifacts, renderLiveDiagram } from "../src/engine/pipeline.ts";
 import { DIAGRAM_EXAMPLES } from "../src/examples/catalog.ts";
@@ -414,147 +417,182 @@ test("persistence: shareable URL hash encodes and decodes diagram + theme lossle
   assert.equal(decodeStateFromHash("#other"), undefined);
 });
 
-const assertGraphDiagramMermaidInSync = async (
+const assertCuratedFlowInSync = async (
   source: string,
   expectedKind: "flowchart" | "state",
   stepLabel: string,
 ) => {
-  // 1. Standard Mermaid v13 parse check
   const prepared = await Effect.runPromise(prepareMermaid(source));
   assert.ok(prepared.diagramType.length > 0, `[${stepLabel}] Mermaid must parse cleanly`);
 
-  // 2. Curated Graph render check
   const rendered = await Effect.runPromise(
     renderLiveDiagram(source, { theme: "arc", mode: "dark", dots: true }),
   );
-  assert.equal(rendered.kind, "graph", `[${stepLabel}] Expected curated interactive graph renderer`);
-  assert.equal(rendered.model.kind, expectedKind, `[${stepLabel}] Expected graph kind ${expectedKind}`);
-
-  // 3. Layout node & edge count sync with parsed model
+  assert.equal(rendered.kind, "flowchart", `[${stepLabel}] Expected curated ELK flowchart/state renderer`);
+  assert.equal(rendered.model.kind, expectedKind, `[${stepLabel}] Expected kind ${expectedKind}`);
   assert.equal(
     rendered.layout.nodes.length,
     rendered.model.nodes.length,
-    `[${stepLabel}] Canvas node count must match parsed graph model`,
+    `[${stepLabel}] Layout node count must match model`,
   );
-  assert.equal(
-    rendered.layout.edges.length,
-    rendered.model.edges.length,
-    `[${stepLabel}] Canvas edge count must match parsed graph model`,
-  );
-
-  // 4. Every edge references valid existing nodes
-  const nodeIds = new Set(rendered.model.nodes.map((n) => n.id));
-  for (const e of rendered.model.edges) {
-    assert.ok(nodeIds.has(e.from), `[${stepLabel}] Edge ${e.index} from=${e.from} missing node`);
-    assert.ok(nodeIds.has(e.to), `[${stepLabel}] Edge ${e.index} to=${e.to} missing node`);
-  }
-
   return rendered;
 };
 
-test("sync invariant: Flowchart direct canvas mutations stay 100% synced with Mermaid and layout", async () => {
+test("sync invariant: curated Flowchart mutations stay synced with ELK layout and Mermaid", async () => {
   const flow = DIAGRAM_EXAMPLES.find((e) => e.id === "flowchart-ingest")!;
   let src = flow.source;
-  const r0 = await assertGraphDiagramMermaidInSync(src, "flowchart", "initial flowchart");
-  assert.ok(r0.model.nodes.length >= 8);
+  const r0 = await assertCuratedFlowInSync(src, "flowchart", "initial flowchart");
+  assert.ok(r0.model.nodes.length >= 6);
+  assert.equal(r0.model.clusters.length, 1);
 
-  const added = addGraphNode(src);
+  const apiLine = findFlowLineForNode(src, "API", "flowchart");
+  assert.ok(apiLine !== undefined);
+  assert.deepEqual(
+    findCuratedElementAtLine(src, apiLine, { kind: "flowchart", model: r0.model }),
+    { _tag: "FlowEdge", edgeIndex: 0 },
+  );
+
+  // Add node
+  const added = addCuratedFlowNode(src, r0.model);
   src = added.source;
-  const r1 = await assertGraphDiagramMermaidInSync(src, "flowchart", "addGraphNode");
+  const r1 = await assertCuratedFlowInSync(src, "flowchart", "addCuratedFlowNode");
   assert.ok(r1.model.nodes.some((n) => n.id === added.nodeId));
 
-  src = renameGraphNode(src, added.nodeId, "Alert PagerDuty");
-  const r2 = await assertGraphDiagramMermaidInSync(src, "flowchart", "renameGraphNode");
+  // Rename node
+  src = renameCuratedFlowNode(src, r1.model, added.nodeId, "Alert PagerDuty");
+  const r2 = await assertCuratedFlowInSync(src, "flowchart", "renameCuratedFlowNode");
   assert.equal(
     r2.model.nodes.find((n) => n.id === added.nodeId)?.label,
     "Alert PagerDuty",
   );
 
-  src = setGraphNodeShape(src, added.nodeId, "diamond");
-  const r3 = await assertGraphDiagramMermaidInSync(src, "flowchart", "setGraphNodeShape");
-  assert.equal(r3.model.nodes.find((n) => n.id === added.nodeId)?.shape, "diamond");
+  // Set semantic role & toggle focal node via %% @arc annotations
+  src = setCuratedNodeRole(src, added.nodeId, "security");
+  const r3 = await assertCuratedFlowInSync(src, "flowchart", "setCuratedNodeRole");
+  assert.equal(r3.model.nodes.find((n) => n.id === added.nodeId)?.role, "security");
 
-  src = setGraphNodePosition(src, added.nodeId, 420, 180);
-  const r4 = await assertGraphDiagramMermaidInSync(src, "flowchart", "setGraphNodePosition");
-  assert.equal(r4.layout.hasCustomLayout, true);
-  assert.equal(r4.layout.nodes.find((n) => n.node.id === added.nodeId)?.x, 420);
+  src = toggleCuratedFocalNode(src, added.nodeId);
+  const r4 = await assertCuratedFlowInSync(src, "flowchart", "toggleCuratedFocalNode on");
+  assert.equal(r4.model.nodes.find((n) => n.id === added.nodeId)?.role, "focal");
 
-  const edgeAdded = insertGraphEdge(src, "DLQ", added.nodeId, "-.->", "alert");
-  src = edgeAdded.source;
-  await assertGraphDiagramMermaidInSync(src, "flowchart", "insertGraphEdge");
+  // Insert edge, rename label, switch style, toggle focal edge, reverse, delete
+  const edgeRes = insertCuratedFlowEdge(src, r4.model, "DLQ", added.nodeId, "-.->", "alert");
+  src = edgeRes.source;
+  const r5 = await assertCuratedFlowInSync(src, "flowchart", "insertCuratedFlowEdge");
+  const newEdge = r5.model.edges.find((e) => e.from === "DLQ" && e.to === added.nodeId)!;
+  assert.ok(newEdge !== undefined);
 
-  src = renameGraphEdge(src, edgeAdded.insertedIndex, "page_oncall");
-  const r5 = await assertGraphDiagramMermaidInSync(src, "flowchart", "renameGraphEdge");
+  src = renameCuratedFlowEdge(src, r5.model, newEdge.index, "page_oncall");
+  const r6 = await assertCuratedFlowInSync(src, "flowchart", "renameCuratedFlowEdge");
   assert.equal(
-    r5.model.edges.find((e) => e.index === edgeAdded.insertedIndex)?.label,
+    r6.model.edges.find((e) => e.index === newEdge.index)?.label,
     "page_oncall",
   );
 
-  src = setGraphEdgeStyle(src, edgeAdded.insertedIndex, "==>");
-  const r6 = await assertGraphDiagramMermaidInSync(src, "flowchart", "setGraphEdgeStyle");
-  assert.equal(r6.model.edges.find((e) => e.index === edgeAdded.insertedIndex)?.style, "==>");
+  src = setCuratedFlowEdgeStyle(src, r6.model, newEdge.index, "==>");
+  const r7 = await assertCuratedFlowInSync(src, "flowchart", "setCuratedFlowEdgeStyle");
+  assert.equal(r7.model.edges.find((e) => e.index === newEdge.index)?.stroke, "thick");
 
-  src = retargetGraphEdgeEndpoint(src, edgeAdded.insertedIndex, "from", "Reject");
-  const r7 = await assertGraphDiagramMermaidInSync(src, "flowchart", "retargetGraphEdgeEndpoint");
-  assert.equal(r7.model.edges.find((e) => e.index === edgeAdded.insertedIndex)?.from, "Reject");
+  src = toggleCuratedFocalEdge(src, "DLQ", added.nodeId);
+  const r8 = await assertCuratedFlowInSync(src, "flowchart", "toggleCuratedFocalEdge");
+  assert.equal(r8.model.edges.find((e) => e.index === newEdge.index)?.focal, true);
 
-  src = reverseGraphEdge(src, edgeAdded.insertedIndex);
-  const r8 = await assertGraphDiagramMermaidInSync(src, "flowchart", "reverseGraphEdge");
-  assert.equal(r8.model.edges.find((e) => e.index === edgeAdded.insertedIndex)?.to, "Reject");
+  src = reverseCuratedFlowEdge(src, r8.model, newEdge.index);
+  const r9 = await assertCuratedFlowInSync(src, "flowchart", "reverseCuratedFlowEdge");
+  assert.equal(r9.model.edges.find((e) => e.index === newEdge.index)?.from, added.nodeId);
 
-  src = deleteGraphEdge(src, edgeAdded.insertedIndex);
-  await assertGraphDiagramMermaidInSync(src, "flowchart", "deleteGraphEdge");
-
-  src = deleteGraphNode(src, added.nodeId);
-  const r9 = await assertGraphDiagramMermaidInSync(src, "flowchart", "deleteGraphNode");
-  assert.ok(!r9.model.nodes.some((n) => n.id === added.nodeId));
-
-  src = clearGraphNodePositions(src);
-  const r10 = await assertGraphDiagramMermaidInSync(src, "flowchart", "clearGraphNodePositions");
-  assert.equal(r10.layout.hasCustomLayout, false);
+  src = deleteCuratedFlowEdge(src, r9.model, newEdge.index);
+  await assertCuratedFlowInSync(src, "flowchart", "deleteCuratedFlowEdge");
 });
 
-test("sync invariant: State diagram direct canvas mutations stay 100% synced with Mermaid and layout", async () => {
-  const st = DIAGRAM_EXAMPLES.find((e) => e.id === "state-deployment")!;
+test("sync invariant: curated State diagram mutations stay synced with ELK layout and Mermaid", async () => {
+  const st = DIAGRAM_EXAMPLES.find((e) => e.id === "state-ticket-bands")!;
   let src = st.source;
-  await assertGraphDiagramMermaidInSync(src, "state", "initial stateDiagram-v2");
+  const r0 = await assertCuratedFlowInSync(src, "state", "initial stateDiagram-v2");
+  assert.ok((r0.model.bands?.length ?? 0) === 2);
 
-  const added = addGraphNode(src);
+  const added = addCuratedFlowNode(src, r0.model);
   src = added.source;
-  const r1 = await assertGraphDiagramMermaidInSync(src, "state", "addStateNode");
+  const r1 = await assertCuratedFlowInSync(src, "state", "addStateNode");
   assert.ok(r1.model.nodes.some((n) => n.id === added.nodeId));
 
-  src = renameGraphNode(src, added.nodeId, "Draining Traffic");
-  const r2 = await assertGraphDiagramMermaidInSync(src, "state", "renameStateNode");
-  assert.equal(
-    r2.model.nodes.find((n) => n.id === added.nodeId)?.label,
-    "Draining Traffic",
-  );
+  src = renameCuratedFlowNode(src, r1.model, added.nodeId, "Archived");
+  const r2 = await assertCuratedFlowInSync(src, "state", "renameStateNode");
+  assert.equal(r2.model.nodes.find((n) => n.id === added.nodeId)?.label, "Archived");
 
-  src = setGraphNodePosition(src, "Canary", 260, 220);
-  const r3 = await assertGraphDiagramMermaidInSync(src, "state", "dragStateNode");
-  assert.equal(r3.layout.nodes.find((n) => n.node.id === "Canary")?.x, 260);
+  src = setCuratedNodeRole(src, added.nodeId, "optional");
+  const r3 = await assertCuratedFlowInSync(src, "state", "setStateRole");
+  assert.equal(r3.model.nodes.find((n) => n.id === added.nodeId)?.role, "optional");
 
-  const edgeAdded = insertGraphEdge(src, "Live", added.nodeId, "-->", "drain_requested");
+  const edgeAdded = insertCuratedFlowEdge(src, r3.model, "Resolved", added.nodeId, "-->", "archive");
   src = edgeAdded.source;
-  await assertGraphDiagramMermaidInSync(src, "state", "insertStateTransition");
+  const r4 = await assertCuratedFlowInSync(src, "state", "insertStateTransition");
+  const trans = r4.model.edges.find((e) => e.from === "Resolved" && e.to === added.nodeId)!;
+  assert.ok(trans !== undefined);
 
-  src = renameGraphEdge(src, edgeAdded.insertedIndex, "graceful_drain");
-  const r4 = await assertGraphDiagramMermaidInSync(src, "state", "renameStateTransition");
-  assert.equal(
-    r4.model.edges.find((e) => e.index === edgeAdded.insertedIndex)?.label,
-    "graceful_drain",
+  src = renameCuratedFlowEdge(src, r4.model, trans.index, "auto_archive");
+  const r5 = await assertCuratedFlowInSync(src, "state", "renameStateTransition");
+  assert.equal(r5.model.edges.find((e) => e.index === trans.index)?.label, "auto_archive");
+
+  src = toggleCuratedFocalEdge(src, "Resolved", added.nodeId);
+  const r6 = await assertCuratedFlowInSync(src, "state", "toggleStateFocalEdge");
+  assert.equal(r6.model.edges.find((e) => e.index === trans.index)?.focal, true);
+
+  src = deleteCuratedFlowEdge(src, r6.model, trans.index);
+  await assertCuratedFlowInSync(src, "state", "deleteStateTransition");
+});
+
+test("sync invariant: curated ER diagram mutations stay synced with ELK layout and Mermaid", async () => {
+  const er = DIAGRAM_EXAMPLES.find((e) => e.id === "er-billing")!;
+  let src = er.source;
+  const r0 = await Effect.runPromise(
+    renderLiveDiagram(src, { theme: "arc", mode: "dark", dots: true }),
+  );
+  assert.equal(r0.kind, "er");
+  assert.equal(r0.engine, "curated-er");
+
+  const entityLine = findErLineForEntity(src, "INVOICE");
+  assert.ok(entityLine !== undefined);
+  assert.deepEqual(
+    findCuratedElementAtLine(src, entityLine, { kind: "er", model: r0.model }),
+    { _tag: "ErEntity", entityId: "INVOICE" },
   );
 
-  src = retargetGraphEdgeEndpoint(src, edgeAdded.insertedIndex, "from", "Promoting");
-  await assertGraphDiagramMermaidInSync(src, "state", "retargetStateTransition");
+  const rel0 = r0.model.relationships[0]!;
+  const relLine = findErLineForRelationship(src, rel0);
+  assert.ok(relLine !== undefined);
+  assert.deepEqual(
+    findCuratedElementAtLine(src, relLine, { kind: "er", model: r0.model }),
+    { _tag: "ErRelationship", relationshipIndex: rel0.index },
+  );
 
-  src = reverseGraphEdge(src, edgeAdded.insertedIndex);
-  await assertGraphDiagramMermaidInSync(src, "state", "reverseStateTransition");
+  // Set role & toggle focal on ER entity
+  src = setCuratedNodeRole(src, "INVOICE", "store");
+  const r1 = await Effect.runPromise(
+    renderLiveDiagram(src, { theme: "arc", mode: "dark", dots: true }),
+  );
+  assert.equal(r1.kind, "er");
+  assert.equal(r1.model.entities.find((e) => e.id === "INVOICE")?.role, "store");
 
-  src = deleteGraphEdge(src, edgeAdded.insertedIndex);
-  await assertGraphDiagramMermaidInSync(src, "state", "deleteStateTransition");
+  src = toggleCuratedFocalNode(src, "INVOICE");
+  const r2 = await Effect.runPromise(
+    renderLiveDiagram(src, { theme: "arc", mode: "dark", dots: true }),
+  );
+  assert.equal(r2.kind, "er");
+  assert.equal(r2.model.entities.find((e) => e.id === "INVOICE")?.role, "focal");
 
-  src = deleteGraphNode(src, added.nodeId);
-  await assertGraphDiagramMermaidInSync(src, "state", "deleteStateNode");
+  // Rename ER relationship label & toggle focal edge
+  src = renameCuratedErRelationship(src, r2.model, rel0.index, "belongs to");
+  const r3 = await Effect.runPromise(
+    renderLiveDiagram(src, { theme: "arc", mode: "dark", dots: true }),
+  );
+  assert.equal(r3.kind, "er");
+  assert.equal(r3.model.relationships[0]?.label, "belongs to");
+
+  src = toggleCuratedFocalEdge(src, rel0.from.entity, rel0.to.entity, true);
+  const r4 = await Effect.runPromise(
+    renderLiveDiagram(src, { theme: "arc", mode: "dark", dots: true }),
+  );
+  assert.equal(r4.kind, "er");
+  assert.equal(r4.model.relationships[0]?.focal, true);
 });

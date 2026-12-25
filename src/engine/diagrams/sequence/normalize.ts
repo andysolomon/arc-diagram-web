@@ -2,6 +2,7 @@ import { Effect } from "effect";
 import { CuratedRenderUnsupportedError } from "../../errors.ts";
 import type { ArcAnnotations } from "../../parser/annotations.ts";
 import type { ActorRole } from "../../themes.ts";
+import { decodeEntities } from "../shared/text.ts";
 import type {
   ArrowHead,
   FragmentOperator,
@@ -94,7 +95,7 @@ const defaultTagForKind = (kind: ParticipantKind, role: ActorRole): string => {
 const splitLabelAndSublabel = (
   rawLabel: string,
 ): { readonly label: string; readonly sublabel: string | undefined } => {
-  const cleaned = rawLabel.replace(/<br\s*\/?>/gi, "\n").trim();
+  const cleaned = decodeEntities(rawLabel.replace(/<br\s*\/?>/gi, "\n")).trim();
   const lines = cleaned
     .split(/\r?\n/)
     .map((line) => line.trim())
@@ -247,7 +248,7 @@ export const normalizeSequenceModel = (
             }
           : undefined;
       return {
-        label: (b.label ?? "").trim(),
+        label: decodeEntities((b.label ?? "").trim()),
         participants: [...(b.participants ?? [])],
         ...(bounds !== undefined ? { bounds } : {}),
       };
@@ -275,7 +276,7 @@ export const normalizeSequenceModel = (
             case "message": {
               const from = typeof item["from"] === "string" ? item["from"] : "";
               const to = typeof item["to"] === "string" ? item["to"] : "";
-              const text = typeof item["text"] === "string" ? item["text"].trim() : "";
+              const text = typeof item["text"] === "string" ? decodeEntities(item["text"].trim()) : "";
               const rawArrow = typeof item["arrow"] === "string" ? item["arrow"] : "solid";
               const rawAct = item["activation"];
               const activation =
@@ -319,7 +320,10 @@ export const normalizeSequenceModel = (
               const participants = Array.isArray(item["participants"])
                 ? item["participants"].filter((p): p is string => typeof p === "string")
                 : [];
-              const text = typeof item["text"] === "string" ? item["text"].trim() : "";
+              const text =
+                typeof item["text"] === "string"
+                  ? decodeEntities(item["text"].replace(/<br\s*\/?>/gi, "\n")).trim()
+                  : "";
               if (participants.length > 0 && text.length > 0) {
                 out.push({ kind: "note", placement, participants, text });
               }
@@ -343,7 +347,7 @@ export const normalizeSequenceModel = (
                 : [];
               const sections: Array<SequenceFragmentSection> = [];
               for (const sec of rawSections) {
-                const secLabel = typeof sec["label"] === "string" ? sec["label"].trim() : "";
+                const secLabel = typeof sec["label"] === "string" ? decodeEntities(sec["label"].trim()) : "";
                 const secStmts = Array.isArray(sec["statements"])
                   ? (sec["statements"] as ReadonlyArray<Record<string, unknown>>)
                   : [];
@@ -382,14 +386,14 @@ export const normalizeSequenceModel = (
       options.title ??
       annotations.title ??
       (raw.accTitle !== undefined && raw.accTitle.trim().length > 0
-        ? raw.accTitle.trim()
+        ? decodeEntities(raw.accTitle.trim())
         : `${actors.map((a) => a.label).slice(0, 3).join(" → ")} sequence`);
 
     const eyebrow = options.eyebrow ?? annotations.eyebrow ?? "Sequence · Arc Diagram";
 
     const description =
       raw.accDescr !== undefined && raw.accDescr.trim().length > 0
-        ? raw.accDescr.trim()
+        ? decodeEntities(raw.accDescr.trim())
         : `Sequence diagram involving ${actors.map((a) => a.label).join(", ")} with ${messageCounter} message${messageCounter === 1 ? "" : "s"}.`;
 
     return {

@@ -15,7 +15,8 @@ import type {
   PositionedNote,
   SequenceLayout,
 } from "./layout.ts";
-import { estimateTextWidth } from "./layout.ts";
+import { renderDotOverlay, renderDotPatternDef } from "../shared/svg.ts";
+import { estimateTextWidth } from "../shared/text.ts";
 
 export interface SequenceSvgProps {
   readonly model: SequenceDiagramModel;
@@ -82,7 +83,7 @@ ${roleRules}
 }`;
 };
 
-const strokeColorForMessage = (kind: MessageStyleKind, theme: ResolvedTheme): string => {
+export const strokeColorForMessage = (kind: MessageStyleKind, theme: ResolvedTheme): string => {
   switch (kind) {
     case "focal":
       return theme.tokens.accent;
@@ -119,13 +120,32 @@ const markerForStart = (
   return "url(#arc-arrow-start)";
 };
 
-const blendedFragmentSurface = (theme: ResolvedTheme): string => {
-  const alpha = theme.mode === "dark" ? 0.04 : 0.02;
+/** How strongly the ink tints a group box, a fragment and an activation bar. */
+export const boxAlpha = (theme: ResolvedTheme): number => (theme.mode === "dark" ? 0.03 : 0.02);
+export const fragmentAlpha = (theme: ResolvedTheme): number => (theme.mode === "dark" ? 0.04 : 0.02);
+export const ACTIVATION_ALPHA = 0.06;
+
+/** The mask that keeps a fragment's guard readable over the lines behind it. */
+export const guardMask = (frag: PositionedFragment, text: string, baseline: number) => ({
+  x: frag.x + 8,
+  y: baseline - 10,
+  width: estimateTextWidth(text, 8.5, 0.62, 0.04) + 12,
+  height: 14,
+});
+
+const rectAttrs = (r: { x: number; y: number; width: number; height: number }) => ({
+  x: String(r.x),
+  y: String(r.y),
+  width: String(r.width),
+  height: String(r.height),
+});
+
+export const blendedFragmentSurface = (theme: ResolvedTheme): string => {
   const fg = {
     r: theme.tokens.inkRgb[0],
     g: theme.tokens.inkRgb[1],
     b: theme.tokens.inkRgb[2],
-    a: alpha,
+    a: fragmentAlpha(theme),
   };
   const composited = compositeOver(fg, parseColor(theme.tokens.paper));
   return `rgb(${composited.r},${composited.g},${composited.b})`;
@@ -134,26 +154,7 @@ const blendedFragmentSurface = (theme: ResolvedTheme): string => {
 const renderDefs = <M>(h: Html.H<M>, theme: ResolvedTheme, dots: boolean) => {
   const t = theme.tokens;
   return h.defs(
-    ...(dots
-      ? [
-          h.pattern
-            .attrs({
-              id: "arc-dots",
-              width: "22",
-              height: "22",
-              patternUnits: "userSpaceOnUse",
-            })
-            .children(
-              h.circle.attrs({
-                class: "arc-dot",
-                cx: "1",
-                cy: "1",
-                r: "0.9",
-                fill: rgba(t.inkRgb, 0.1),
-              }),
-            ),
-        ]
-      : []),
+    ...(dots ? [renderDotPatternDef(h, theme)] : []),
     h.marker
       .attrs({
         id: "arc-arrow",
@@ -345,7 +346,7 @@ const renderActor = <M>(h: Html.H<M>, pos: PositionedActor, theme: ResolvedTheme
 
 const renderFragmentFrame = <M>(h: Html.H<M>, frag: PositionedFragment, theme: ResolvedTheme) => {
   const t = theme.tokens;
-  const frameFill = rgba(t.inkRgb, theme.mode === "dark" ? 0.04 : 0.02);
+  const frameFill = rgba(t.inkRgb, fragmentAlpha(theme));
   const frameStroke = rgba(t.inkRgb, 0.22);
 
   return h.g.attrs({ "data-fragment": frag.operator }).children(
@@ -407,10 +408,7 @@ const renderFragmentGuards = <M>(h: Html.H<M>, frag: PositionedFragment, theme: 
       ? [
           h.rect.attrs({
             class: "arc-frag-guard-mask",
-            x: String(frag.x + 8),
-            y: String(frag.firstGuardY - 10),
-            width: String(estimateTextWidth(frag.firstGuardText, 8.5, 0.62, 0.04) + 12),
-            height: "14",
+            ...rectAttrs(guardMask(frag, frag.firstGuardText, frag.firstGuardY)),
             rx: "2",
             fill: surface,
           }),
@@ -430,10 +428,7 @@ const renderFragmentGuards = <M>(h: Html.H<M>, frag: PositionedFragment, theme: 
     ...frag.dividers.flatMap((div) => [
       h.rect.attrs({
         class: "arc-frag-guard-mask",
-        x: String(frag.x + 8),
-        y: String(div.guardY - 10),
-        width: String(estimateTextWidth(div.guardText, 8.5, 0.62, 0.04) + 12),
-        height: "14",
+        ...rectAttrs(guardMask(frag, div.guardText, div.guardY)),
         rx: "2",
         fill: surface,
       }),
@@ -756,16 +751,7 @@ export const renderSequenceSvgView = <M>(h: Html.H<M>, props: SequenceSvgProps) 
         height: String(layout.height),
         fill: t.paper,
       }),
-      ...(dots
-        ? [
-            h.rect.attrs({
-              width: String(layout.width),
-              height: String(layout.height),
-              fill: "url(#arc-dots)",
-              opacity: "0.55",
-            }),
-          ]
-        : []),
+      ...(dots ? [renderDotOverlay(h, layout.width, layout.height)] : []),
       // Participant group boxes
       ...layout.boxes.map((box) =>
         h.g.attrs({ "data-box": box.label }).children(
@@ -776,7 +762,7 @@ export const renderSequenceSvgView = <M>(h: Html.H<M>, props: SequenceSvgProps) 
             width: String(box.width),
             height: String(box.height),
             rx: "8",
-            fill: rgba(t.inkRgb, theme.mode === "dark" ? 0.03 : 0.02),
+            fill: rgba(t.inkRgb, boxAlpha(theme)),
             stroke: rgba(t.inkRgb, 0.16),
             "stroke-width": "1",
           }),
@@ -821,7 +807,7 @@ export const renderSequenceSvgView = <M>(h: Html.H<M>, props: SequenceSvgProps) 
           y: String(act.y),
           width: String(act.width),
           height: String(act.height),
-          fill: rgba(t.inkRgb, 0.06),
+          fill: rgba(t.inkRgb, ACTIVATION_ALPHA),
           stroke: t.muted,
           "stroke-width": "0.8",
         }),

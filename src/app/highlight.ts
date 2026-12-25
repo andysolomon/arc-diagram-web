@@ -10,9 +10,11 @@ interface Token {
 const HEADER_RE =
   /^(\s*)(sequenceDiagram|flowchart|graph|stateDiagram-v2|stateDiagram|erDiagram|classDiagram|gitGraph|gantt|timeline|journey|mindmap|pie|quadrantChart|architecture-beta)\b(.*)$/;
 const KEYWORD_RE =
-  /^(\s*)(participant|actor|boundary|control|entity|database|collections|queue|autonumber|activate|deactivate|alt|else|opt|loop|par|and|critical|option|break|rect|end|box|Note|title|section|subgraph|branch|checkout|commit|merge)\b(.*)$/;
+  /^(\s*)(participant|actor|boundary|control|entity|database|collections|queue|autonumber|activate|deactivate|alt|else|opt|loop|par|and|critical|option|break|rect|end|box|Note|note|state|direction|title|section|subgraph|branch|checkout|commit|merge)\b(.*)$/;
 const MESSAGE_RE =
   /^(\s*)([A-Za-z0-9_.-]+)(\s*)(<<->>|<<-->>|->>|-->>|->|-->|-x|--x|-\)|--\))([+-]?)(\s*)([A-Za-z0-9_.-]+)(\s*:\s*)(.*)$/;
+const ER_REL_RE =
+  /^(\s*)([A-Za-z0-9_.-]+)(\s+)([|o}][|o{](?:--|\.\.)[|o{][|o{]|[\|}o]+(?:--|\.\.)[\|{o]+)(\s+)([A-Za-z0-9_.-]+)(\s*:\s*)(.*)$/;
 
 export const tokenizeMermaidLine = (line: string): ReadonlyArray<Token> => {
   const trimmed = line.trim();
@@ -31,6 +33,20 @@ export const tokenizeMermaidLine = (line: string): ReadonlyArray<Token> => {
       { kind: "plain", text: header[1] ?? "" },
       { kind: "kw", text: header[2] ?? "" },
       { kind: "label", text: header[3] ?? "" },
+    ];
+  }
+
+  const erRel = ER_REL_RE.exec(line);
+  if (erRel !== null) {
+    return [
+      { kind: "plain", text: erRel[1] ?? "" },
+      { kind: "actor", text: erRel[2] ?? "" },
+      { kind: "plain", text: erRel[3] ?? "" },
+      { kind: "arrow", text: erRel[4] ?? "" },
+      { kind: "plain", text: erRel[5] ?? "" },
+      { kind: "actor", text: erRel[6] ?? "" },
+      { kind: "plain", text: erRel[7] ?? "" },
+      { kind: "label", text: erRel[8] ?? "" },
     ];
   }
 

@@ -1,13 +1,17 @@
 # arc-diagram-web
 
-Interactive Focus Canvas Mermaid diagram editor built with TypeScript, Effect TS (`effect@4.2.1`), Effect UI (`effect/ui`, `effect/ui/html`), and Mermaid v13.
+Interactive Focus Canvas Mermaid diagram editor built with TypeScript, Effect TS (`effect@4.2.1`), Effect UI (`effect/ui`, `effect/ui/html`), `elkjs`, and Mermaid v13.
 
 ## Features
 
 - **Default `arc` dark Focus Canvas** with 5 WCAG-verified Arc themes (`arc`, `chalk`, `amber`, `cobalt`, `ink`) and `dark`, `light`, or `auto` polarity.
-- **Minimizable floating Mermaid editor (`Cmd+\` / `Ctrl+\`)** that collapses to a compact top-left pill so the diagram canvas expands to full width.
-- **Bidirectional Sequence editing**: edit Mermaid text on the left or manipulate actors, arrows (`->>`, `-->>`, `--)`, `<<->>`, `-x`), activations (`+`), focal highlights, notes, and fragments directly on the canvas.
-- **14 examples across 12 Mermaid diagram types**: curated interactive Sequence diagrams plus live themed Mermaid fallback for Flowchart, State, ER, Class, Git Graph, Gantt, Timeline, User Journey, Mindmap, Pie, and Quadrant charts.
+- **4 curated Arc renderers** matching `andysolomon/arc-skills`'s `arc-diagram` engine pixel-for-pixel:
+  - **Sequence diagrams**: full bidirectional canvas editing (drag actors, arrows, activations, focal highlights, notes, fragments, and resizable group boxes) with actor-attached editable draw.io export.
+  - **Flowcharts**: ELK-based orthogonal layout with subgraphs, curated node shapes, label placement off borders and lines, wide row folding, focal accents, and editable draw.io export.
+  - **State diagrams**: composite states, parallel regions, forks/joins/choices, notes, titled `%% @arc band` strips, folding, and editable draw.io export.
+  - **Entity Relationship (ER) diagrams**: entity cards with PK/FK/UK rows, field-level port attachment, crow's feet, join-table styling, hub columns & folding, untangled trunks, and editable draw.io export.
+- **Automatic Mermaid fallback** for Class, Git Graph, Gantt, Timeline, User Journey, Mindmap, Pie, Quadrant, and any diagram opting out of curated layout, with warnings surfaced cleanly.
+- **Minimizable floating Mermaid editor (`Cmd+\` / `Ctrl+\`)** with live line sync, click-to-select inspection, `%% @arc` semantic role/focal annotations, localStorage autosave, and shareable URL hashes.
 - **Responsive Desktop, iPad, and iPhone modes**: mobile uses a clean single-view `Diagram | Mermaid` switcher without split-screen clutter.
 - **Exports**: Copy SVG, `.svg`, adaptive `.auto.svg` (`prefers-color-scheme`), editable `.drawio.svg`, 2x `.png`, standalone `.html`, and `.mmd`.
 
