@@ -3,10 +3,11 @@ import { Effect } from "effect";
 import { CuratedRenderUnsupportedError } from "../../errors.ts";
 import { elk } from "../shared/elk.ts";
 import { estimateTextWidth, hasNonLatinScript, round4, snap4, wrapWords } from "../shared/text.ts";
+import { cardSize, CARD } from "./card.ts";
 import { anyOverlap, planBands, settleEnds, type BandEdge, type BandItem, type BandPlan } from "./bands.ts";
 import { foldRows, type FoldItem } from "./fold.ts";
 import { crossesRect, horizontal, runsAlongside, simplified, vertical } from "./geometry.ts";
-import type { FlowBand, FlowCluster, FlowEdge, FlowNode, FlowShape, FlowchartModel } from "./model.ts";
+import type { FlowBand, FlowCluster, FlowEdge, FlowHead, FlowNode, FlowShape, FlowchartModel } from "./model.ts";
 
 export interface Point {
   readonly x: number;
@@ -37,11 +38,20 @@ export interface PositionedEdgeLabel extends Rect {
   readonly uppercase: boolean;
 }
 
+/** How many, written beside one end of a class's relation. */
+export interface PositionedEndLabel extends Rect {
+  readonly text: string;
+  /** The side of the box its text starts from: the one nearer the line. */
+  readonly anchor: "start" | "end";
+}
+
 export interface PositionedFlowEdge {
   readonly edge: FlowEdge;
   /** First point on the source's outline, last on the target's. Empty for invisible edges. */
   readonly points: ReadonlyArray<Point>;
   readonly label?: PositionedEdgeLabel | undefined;
+  readonly startLabel?: PositionedEndLabel | undefined;
+  readonly endLabel?: PositionedEndLabel | undefined;
   readonly back?: true | undefined;
 }
 
@@ -67,7 +77,10 @@ export interface RegionDivider {
 }
 
 export interface FlowLegendItem {
-  readonly kind: "shape" | "focal-node" | "store" | "link" | "back" | "dotted" | "thick" | "focal-edge";
+  readonly kind: "shape" | "focal-node" | "store" | "link" | "back" | "dotted" | "thick" | "focal-edge" | "relation";
+  /** For a `relation` item, the mark its line ends in and whether the line is dashed. */
+  readonly head?: FlowHead | undefined;
+  readonly dashed?: boolean | undefined;
   /** For a `shape` item, the shape its glyph is drawn as. */
   readonly shape?: FlowShape | undefined;
   /** For a `shape` item, the kind of banded state it stands for. */
@@ -110,6 +123,7 @@ export const CLUSTER_TITLE = { size: 8.5, advance: 0.62, spacing: 0.12, height: 
 /** A composite state is a state, so its title is a name, not a group's caption. */
 export const COMPOSITE_TITLE = { size: 11, advance: 0.62, spacing: 0, height: 16 } as const;
 export const NOTE_TEXT = { size: 10, advance: 0.6, lineHeight: 14 } as const;
+export const END_LABEL = { size: 9, advance: 0.62, height: 12 } as const;
 
 const MARGIN = 48;
 const LEGEND_MIN_ROW = 560;
@@ -146,8 +160,72 @@ const NAME_CHARS = 28;
 const DECISION_CHARS = 18;
 
 /** Sizes a node so its text fits inside the shape's outline, not just its bounding box. */
+/** The lines that leave one class as one: those to the kinds of it, and those to what implements it. */
+const fansOf = (model: FlowchartModel): ReadonlyArray<ReadonlyArray<FlowEdge>> =>
+  model.kind !== "class"
+    ? []
+    : model.nodes.flatMap((n) =>
+        (["normal", "dotted"] as const).flatMap((stroke) => {
+          const kinds = model.edges.filter(
+            (e) => e.from === n.id && e.to !== n.id && e.headStart === "triangle" && e.headEnd === "none" && e.stroke === stroke,
+          );
+          return kinds.length < 2 ? [] : [kinds];
+        }),
+      );
+
+/**
+ * How far apart the lines on one side of a class are: far enough for their marks, and for the
+ * widest of the numbers `on` them to sit between two of them.
+ */
+const endsApart = (numbers: ReadonlyArray<string>, across: boolean): number => {
+  if (numbers.length === 0) return ENDS_ROOM.class.apart;
+  // A number sits beside a line that runs up or down, and above or below one that runs across.
+  const widest = across ? END_LABEL.height : Math.max(...numbers.map((t) => Math.ceil(estimateTextWidth(t, END_LABEL.size, END_LABEL.advance))));
+  return Math.max(ENDS_ROOM.class.apart, TRIANGLE.width + END_LABEL_OFF.mark + widest + 2);
+};
+
+/**
+ * How long the side of a class that its lines leave or arrive on has to be. ELK spreads the
+ * lines on a side evenly along it, so a short side would have their marks and numbers touch.
+ */
+const endsRoom = (node: FlowNode, model: FlowchartModel): number => {
+  const shared = new Map(fansOf(model).flatMap((fan) => fan.slice(1).map((e) => [e.index, fan[0]!.index] as const)));
+  const drawn = model.edges.filter((e) => e.stroke !== "invisible" && e.note === undefined && e.from !== e.to);
+  const own = drawn.filter((e) => e.from === node.id || e.to === node.id);
+  // The lines to one class are all on the side that faces it. Lines that only leave are on one
+  // side and lines that only arrive on the other, and where both run, either side may be theirs.
+  const sides = { leaving: 0, arriving: 0 };
+  for (const other of new Set(own.map((e) => (e.from === node.id ? e.to : e.from)))) {
+    const leaving = new Set(own.filter((e) => e.to === other).map((e) => shared.get(e.index) ?? e.index)).size;
+    const arriving = own.filter((e) => e.from === other).length;
+    if (arriving === 0 || leaving === 0) {
+      sides.leaving += leaving;
+      sides.arriving += arriving;
+    } else {
+      sides.leaving += leaving + arriving;
+      sides.arriving += leaving + arriving;
+    }
+  }
+  const most = Math.max(sides.leaving, sides.arriving);
+  if (most < 2) return 0;
+  const numbers = own.flatMap((e) => [e.from === node.id ? e.startLabel : undefined, e.to === node.id ? e.endLabel : undefined].filter((t) => t !== undefined));
+  return (most + 1) * endsApart(numbers, flowsAcross(model));
+};
+
 const sizeNode = (node: FlowNode, model: FlowchartModel, backward: ReadonlySet<number>): SizedNode => {
   if (node.label === "") return { node, ...textlessSize(node, model, backward), ...NO_CONTENT };
+  if (node.shape === "card") {
+    const size = cardSize(node);
+    const room = endsRoom(node, model);
+    const across = flowsAcross(model);
+    return {
+      ...NO_CONTENT,
+      node,
+      width: across ? size.width : Math.max(size.width, snap4(room)),
+      height: across ? Math.max(size.height, snap4(room)) : size.height,
+      labelLines: [node.label],
+    };
+  }
   if (node.shape === "note") {
     const labelLines = node.label.split("\n").flatMap((line) => wrapWords(line, 34));
     const contentWidth = widest(labelLines, NOTE_TEXT.size, NOTE_TEXT.advance);
@@ -292,7 +370,13 @@ const edgesOnBusierSide = (node: FlowNode, model: FlowchartModel, backward: Read
 };
 
 /** Space between two steps along the flow. A flowchart's also holds a label beside its line. */
-const LAYER_GAP = { flowchart: 40, state: 32 } as const;
+// A class's lines end in marks up to 14px long, with a number beside them.
+const LAYER_GAP = { flowchart: 40, state: 32, class: 56 } as const;
+/**
+ * How far a line runs from a node before it may turn, and how far apart the lines on one side
+ * of a node are. A class's lines end in marks, with a number beside them, which need more of both.
+ */
+const ENDS_ROOM = { flowchart: { stub: 20, apart: 12 }, state: { stub: 20, apart: 12 }, class: { stub: 28, apart: 28 } } as const;
 const LABEL_MARGIN = 6;
 const LABELS_HELPED_ONE_BY_ONE = 4;
 
@@ -306,7 +390,7 @@ const LABELS_HELPED_ONE_BY_ONE = 4;
 type LabelRoom = "none" | "snug" | "roomy";
 
 const firstLabelRoom = (model: FlowchartModel): LabelRoom =>
-  model.kind === "flowchart" && !flowsAcross(model) ? "none" : "snug";
+  model.kind !== "state" && !flowsAcross(model) ? "none" : "snug";
 
 const snugLabelSize = (size: { readonly width: number; readonly height: number }, model: FlowchartModel) => {
   const rest = (length: number): number => Math.max(1, length + 2 * LABEL_MARGIN - 2 * LAYER_GAP[model.kind]);
@@ -427,6 +511,8 @@ export const shapeCornerRadius = (shape: FlowShape, w: number, h: number): numbe
       return Math.min(w, h) / 2;
     case "bar":
       return 2;
+    case "card":
+      return CARD.radius;
     default:
       return 4;
   }
@@ -498,7 +584,7 @@ const CLUSTER_PAD = 16;
 
 const ELK_DIRECTION = { TB: "DOWN", BT: "UP", LR: "RIGHT", RL: "LEFT" } as const;
 
-const DIAGRAM_TYPE = { flowchart: "flowchart-v2", state: "stateDiagram" } as const;
+const DIAGRAM_TYPE = { flowchart: "flowchart-v2", state: "stateDiagram", class: "classDiagram" } as const;
 
 /**
  * Lays out a curated flowchart with ELK's layered algorithm and orthogonal edge routing: every
@@ -543,6 +629,11 @@ export const layoutFlowchart = (
   // ELK doesn't hand a container's spacing down, so the same steps inside a composite state and
   // out have to be asked for at every level.
   const layerGap = String(LAYER_GAP[model.kind]);
+  // Beside a fan ELK sets the lines as close as this, not evenly along the side.
+  const apart =
+    model.kind === "class"
+      ? endsApart(model.edges.flatMap((e) => [e.startLabel, e.endLabel].filter((t) => t !== undefined)), flowsAcross(model))
+      : ENDS_ROOM[model.kind].apart;
 
   const attempt = (
     ports: ReturnType<typeof decisionPorts>,
@@ -602,6 +693,10 @@ export const layoutFlowchart = (
                 "elk.padding": `[top=${TITLE_BAND},left=${CLUSTER_PAD},bottom=${CLUSTER_PAD},right=${CLUSTER_PAD + (extra.get(c.id) ?? 0)}]`,
                 ...(room.length > 0 ? { "elk.spacing.labelNode": "0" } : {}),
                 "elk.layered.spacing.nodeNodeBetweenLayers": layerGap,
+                // A line in a namespace needs the same run before it turns as one outside, and as much room beside it.
+                ...(model.kind === "class"
+                  ? { "elk.layered.spacing.edgeNodeBetweenLayers": String(ENDS_ROOM.class.stub), "elk.spacing.portPort": String(apart) }
+                  : {}),
                 // Keeps the regions in order, by their positions. That only holds when ELK arranges
                 // the composite on its own (-1), not in one sweep with what is around it.
                 ...((model.regions ?? []).some((r) => r.cluster === c.id)
@@ -642,7 +737,8 @@ export const layoutFlowchart = (
               ...(room.length > 0 ? { labels: room } : {}),
               ...(own !== undefined
                 ? {
-                    ports: own.map((pt) => ({ id: pt.id, width: 0, height: 0, layoutOptions: { "elk.port.side": pt.side } })),
+                    // The lines of a fan share a port.
+                    ports: [...new Map(own.map((pt) => [pt.id, pt])).values()].map((pt) => ({ id: pt.id, width: 0, height: 0, layoutOptions: { "elk.port.side": pt.side } })),
                   }
                 : {}),
               layoutOptions: {
@@ -672,10 +768,10 @@ export const layoutFlowchart = (
         "elk.spacing.nodeNode": "40",
         "elk.layered.spacing.nodeNodeBetweenLayers": layerGap,
         "elk.spacing.edgeNode": "20",
-        "elk.layered.spacing.edgeNodeBetweenLayers": "20",
+        "elk.layered.spacing.edgeNodeBetweenLayers": String(ENDS_ROOM[model.kind].stub),
         "elk.spacing.edgeEdge": "12",
         "elk.layered.spacing.edgeEdgeBetweenLayers": "12",
-        "elk.spacing.portPort": "12",
+        "elk.spacing.portPort": String(apart),
         "elk.spacing.edgeLabel": "6",
         "elk.edgeLabels.inline": "false",
         "elk.layered.nodePlacement.strategy": "BRANDES_KOEPF",
@@ -855,8 +951,9 @@ export const layoutFlowchart = (
 
   if (model.bands !== undefined) return attempt(new Map(), false);
 
-  // A diamond's side exits are a nicety: when the layout they lead to can't be used (a label
-  // with no room beside its line, say), the chart is laid out again with every exit free.
+  // A diamond's side exits are a nicety, and so is a fan: when the layout they lead to can't be
+  // used (a label with no room beside its line, say), the chart is laid out again with every
+  // exit free.
   const foldable = model.kind === "state" && flowsAcross(model);
   const foldedOrPlain = (ports: ReturnType<typeof decisionPorts>) =>
     foldable ? attempt(ports, true).pipe(Effect.catch(() => attempt(ports, false))) : attempt(ports, false);
@@ -1217,6 +1314,7 @@ const placeLayout = (
   // Edge labels are placed after straightening, so only self-loop labels are in the way here.
   const loopLabels = [...loopRoutes.values()].flatMap((r) => (r.label !== undefined ? [r.label] : []));
   straightenEndJogs(model, rawRoutes, ends, nodes, model.clusters.map((c) => boxes.get(c.id)!), loopLabels);
+  untangleFans(model, rawRoutes);
 
   const routed: Array<PositionedFlowEdge> = model.edges.map((e) => {
     if (e.stroke === "invisible") return { edge: e, points: [] };
@@ -1242,16 +1340,22 @@ const placeLayout = (
   if (dividers === undefined) return Effect.fail(engineFailure("the layout could not set a composite state's regions apart"));
   const { titled: clusters, crowded } = placeTitles(untitled, routed);
   const bands = withTitles(unplacedBands, routed);
-  const placed = placeEdgeLabels(routed, nodes, [...clusters, ...bands], dividers, bands.length > 0 ? LINE_ROOM_BANDS : LINE_ROOM);
+  // A number has to be at its end of the line, so the numbers go first and the labels keep off them.
+  const numbered = withEndLabels(routed, nodes, clusters.map((c) => c.titleBox));
+  if (numbered === undefined) return Effect.fail(engineFailure("a number has no room beside its end of a line"));
+  const numbers = numbered.flatMap((e) => [e.startLabel, e.endLabel].filter((r) => r !== undefined));
+  const placed = placeEdgeLabels(numbered, nodes, [...clusters, ...bands], dividers, bands.length > 0 ? LINE_ROOM_BANDS : LINE_ROOM, numbers);
   const short = new Map([...crowded].map(([c, by]) => [c.cluster.id, by]));
   if (placed.unplaced !== undefined) return Effect.succeed({ crowded: short, cramped: placed.unplaced });
-  const edges = placed.edges.map((e) => (backward.has(e.edge.index) ? { ...e, back: true as const } : e));
+  // A class's dashes say what kind of relation it is, so one that runs back keeps its own line.
+  const edges = placed.edges.map((e) => (backward.has(e.edge.index) && model.kind !== "class" ? { ...e, back: true as const } : e));
 
   // ---- shift everything so the drawing starts at the margin, then size the canvas
   const rects: Array<Rect> = [
     ...nodes,
     ...clusters,
     ...edges.flatMap((e) => (e.label !== undefined ? [e.label] : [])),
+    ...edges.flatMap((e) => [e.startLabel, e.endLabel].filter((l) => l !== undefined)),
     ...bands,
   ];
   const points = edges.flatMap((e) => e.points);
@@ -1275,6 +1379,8 @@ const placeLayout = (
     ...e,
     points: e.points.map(shiftPoint),
     ...(e.label !== undefined ? { label: shiftRect(e.label) } : {}),
+    ...(e.startLabel !== undefined ? { startLabel: shiftRect(e.startLabel) } : {}),
+    ...(e.endLabel !== undefined ? { endLabel: shiftRect(e.endLabel) } : {}),
   }));
 
   let width = snap4(maxX + dx + MARGIN);
@@ -1594,6 +1700,15 @@ const decisionPorts = (
       })),
     );
   }
+  // The classes that are kinds of one class share a triangle on it: their lines leave it as one
+  // and part further on. So do the classes that implement one interface.
+  if (model.kind === "class") {
+    for (const fan of fansOf(model)) {
+      const { from, stroke } = fan[0]!;
+      const ports = fan.map((e): DecisionPort => ({ id: `${from}\u0000fan-${stroke}`, edge: e.index, side: ahead }));
+      result.set(from, [...(result.get(from) ?? []), ...ports]);
+    }
+  }
   return result;
 };
 
@@ -1725,19 +1840,90 @@ const LINE_ROOM_BANDS = EDGE_LABEL.height + 2 * LABEL_GAP;
 const BORDER_CLEAR = 2;
 
 export const ARROWHEAD = { length: 10, width: 8 };
+/** A class diagram's marks: the triangle of "is a" and the diamond of "is part of". */
+export const TRIANGLE = { length: 14, width: 12 };
+export const DIAMOND = { length: 16, width: 8 };
+
+export const headSize = (head: FlowHead): { readonly length: number; readonly width: number } =>
+  head === "triangle" ? TRIANGLE : head === "diamond" || head === "diamondHollow" ? DIAMOND : ARROWHEAD;
 
 const arrowheadBoxes = (e: PositionedFlowEdge): ReadonlyArray<Rect> => {
-  const box = (tip: Point, before: Point): Rect => {
-    const { length, width } = ARROWHEAD;
+  const box = (tip: Point, before: Point, head: FlowHead): Rect => {
+    const { length, width } = headSize(head);
     return vertical(tip, before)
       ? { x: tip.x - width / 2, y: before.y < tip.y ? tip.y - length : tip.y, width, height: length }
       : { x: before.x < tip.x ? tip.x - length : tip.x, y: tip.y - width / 2, width: length, height: width };
   };
   if (e.points.length < 2) return [];
   return [
-    ...(e.edge.headEnd !== "none" ? [box(e.points.at(-1)!, e.points.at(-2)!)] : []),
-    ...(e.edge.headStart !== "none" ? [box(e.points[0]!, e.points[1]!)] : []),
+    ...(e.edge.headEnd !== "none" ? [box(e.points.at(-1)!, e.points.at(-2)!, e.edge.headEnd)] : []),
+    ...(e.edge.headStart !== "none" ? [box(e.points[0]!, e.points[1]!, e.edge.headStart)] : []),
   ];
+};
+
+/** How far a number is from the class its end of the line is on, and from the line and its mark. */
+const END_LABEL_OFF = { node: 4, mark: 4, line: 4 } as const;
+/** A number starts no further than this from the end of the line it is about. */
+const END_LABEL_REACH = 24;
+
+/**
+ * Puts each number beside its end of the line. It goes next to the mark there, on the right of
+ * a line that runs up or down or above one that runs across, or on the other side when that is
+ * taken, or just past the mark on either side. Undefined when a number has no free place.
+ * The labels on the lines are placed after the numbers, and keep off them.
+ */
+const withEndLabels = (
+  edges: ReadonlyArray<PositionedFlowEdge>,
+  nodes: ReadonlyArray<PositionedFlowNode>,
+  titles: ReadonlyArray<Rect>,
+): ReadonlyArray<PositionedFlowEdge> | undefined => {
+  // Only the labels of lines from a class to itself are placed by now.
+  const placed: Array<Rect> = edges.flatMap((e) => (e.label !== undefined && e.edge.from === e.edge.to ? [e.label] : []));
+  const marks = edges.flatMap(arrowheadBoxes);
+  const taken = (r: Rect): boolean =>
+    placed.some((other) => rectsMeet(grown(other, LABEL_GAP), r)) ||
+    nodes.some((n) => rectsMeet(n, r)) ||
+    titles.some((t) => rectsMeet(t, r)) ||
+    marks.some((m) => rectsMeet(m, r)) ||
+    edges.some((e) => e.points.some((p, i) => i > 0 && crossesRect(e.points[i - 1]!, p, grown(r, LINE_CLEAR))));
+  const at = (tip: Point, next: Point, head: FlowHead, text: string): PositionedEndLabel | undefined => {
+    const width = Math.ceil(estimateTextWidth(text, END_LABEL.size, END_LABEL.advance));
+    const { height } = END_LABEL;
+    const mark = head === "none" ? { length: 0, width: 0 } : headSize(head);
+    // Beside the mark, then past it and closer to the line, then a line of text further on.
+    const past = mark.length + (head === "none" ? END_LABEL_OFF.node : END_LABEL_OFF.mark);
+    const places = [
+      { along: END_LABEL_OFF.node, aside: mark.width / 2 + END_LABEL_OFF.mark },
+      ...(head === "none" ? [] : [{ along: past, aside: END_LABEL_OFF.line }]),
+      { along: Math.min(past + height, END_LABEL_REACH - height), aside: END_LABEL_OFF.line },
+    ];
+    const spots: ReadonlyArray<PositionedEndLabel> = places.flatMap(({ along, aside }) =>
+      vertical(tip, next)
+        ? [tip.x + aside, tip.x - aside - width].map((x, i) => ({
+            text, width, height, x, anchor: i === 0 ? "start" as const : "end" as const,
+            y: next.y > tip.y ? tip.y + along : tip.y - along - height,
+          }))
+        : [tip.y - aside - height, tip.y + aside].map((y) => ({
+            text, width, height, y, anchor: next.x > tip.x ? "start" as const : "end" as const,
+            x: next.x > tip.x ? tip.x + along : tip.x - along - width,
+          })),
+    );
+    const spot = spots.find((r) => !taken(r));
+    if (spot !== undefined) placed.push(spot);
+    return spot;
+  };
+  const out: Array<PositionedFlowEdge> = [];
+  for (const e of edges) {
+    if (e.points.length < 2 || (e.edge.startLabel === undefined && e.edge.endLabel === undefined)) {
+      out.push(e);
+      continue;
+    }
+    const startLabel = e.edge.startLabel !== undefined ? at(e.points[0]!, e.points[1]!, e.edge.headStart, e.edge.startLabel) : undefined;
+    const endLabel = e.edge.endLabel !== undefined ? at(e.points.at(-1)!, e.points.at(-2)!, e.edge.headEnd, e.edge.endLabel) : undefined;
+    if ((e.edge.startLabel !== undefined && startLabel === undefined) || (e.edge.endLabel !== undefined && endLabel === undefined)) return undefined;
+    out.push({ ...e, ...(startLabel !== undefined ? { startLabel } : {}), ...(endLabel !== undefined ? { endLabel } : {}) });
+  }
+  return out;
 };
 
 const CORNER_RADIUS = 8;
@@ -1795,6 +1981,7 @@ const placeEdgeLabels = (
   clusters: ReadonlyArray<Titled>,
   dividers: ReadonlyArray<RegionDivider>,
   roomUnder: number,
+  numbers: ReadonlyArray<Rect> = [],
 ): { readonly edges: ReadonlyArray<PositionedFlowEdge>; readonly unplaced?: number; readonly squeezed?: number; readonly misread?: number } => {
   const segments = edges.flatMap((e) => e.points.slice(1).map((b, i) => ({ a: e.points[i]!, b })));
   const isLoop = (e: PositionedFlowEdge): boolean => e.edge.from === e.edge.to;
@@ -1804,6 +1991,7 @@ const placeEdgeLabels = (
     ...edges.flatMap(arrowheadBoxes),
     ...clusters.map((c) => c.titleBox),
     ...edges.flatMap((e) => (e.label !== undefined && isLoop(e) ? [e.label] : [])),
+    ...numbers.map((r) => grown(r, LABEL_GAP)),
   ];
 
   const corners = edges.flatMap(roundedCornerBoxes);
@@ -1977,16 +2165,99 @@ const straightenEndJogs = (
     return [moved, ...pts.slice(3)];
   };
 
+  // The lines of a fan leave their class at one point, so only their far ends slide.
+  const fanned = new Set(fansOf(model).flatMap((fan) => fan.map((e) => e.index)));
   for (const e of model.edges) {
     const pts = routes.get(e.index);
     if (pts === undefined) continue;
     const from = ends.get(e.from)!;
     const to = ends.get(e.to)!;
-    const start = tryStart(e.index, pts, from, e.to);
+    const start = fanned.has(e.index) ? undefined : tryStart(e.index, pts, from, e.to);
     if (start !== undefined) routes.set(e.index, [...start]);
     const current = routes.get(e.index)!;
     const end = tryStart(e.index, [...current].reverse(), to, e.from);
     if (end !== undefined) routes.set(e.index, [...end].reverse());
+  }
+};
+
+// ---------------------------------------------------------------- fans
+
+const along = (points: ReadonlyArray<Point>): ReadonlyArray<{ readonly a: Point; readonly b: Point; readonly from: number; readonly to: number }> => {
+  let from = 0;
+  return points.slice(1).map((b, i) => {
+    const a = points[i]!;
+    const to = from + Math.hypot(b.x - a.x, b.y - a.y);
+    const run = { a, b, from, to };
+    from = to;
+    return run;
+  });
+};
+
+/** How far two routes from one point are the same line. */
+const sharedStart = (a: ReadonlyArray<Point>, b: ReadonlyArray<Point>): number => {
+  const [runsA, runsB] = [along(a), along(b)];
+  let shared = 0;
+  for (let i = 0; i < Math.min(runsA.length, runsB.length); i += 1) {
+    const [p, q] = [runsA[i]!, runsB[i]!];
+    const [lengthP, lengthQ] = [p.to - p.from, q.to - q.from];
+    const sameWay = lengthP > 0 && lengthQ > 0 && Math.abs((p.b.x - p.a.x) / lengthP - (q.b.x - q.a.x) / lengthQ) < 1e-6 && Math.abs((p.b.y - p.a.y) / lengthP - (q.b.y - q.a.y) / lengthQ) < 1e-6;
+    if (!sameWay) break;
+    shared += Math.min(lengthP, lengthQ);
+    if (Math.abs(lengthP - lengthQ) > 1e-6) break;
+  }
+  return shared;
+};
+
+/**
+ * ELK draws a fan as one line that branches, and now and then two of its branches part and
+ * meet again further on. The one that comes back takes the other's way there, so that the fan
+ * stays a tree.
+ */
+const untangleFans = (model: FlowchartModel, routes: Map<number, Array<Point>>): void => {
+  /** `b` led along `a` as far as the last place it comes back to `a`, or undefined when it doesn't. */
+  const rejoined = (a: ReadonlyArray<Point>, b: ReadonlyArray<Point>): Array<Point> | undefined => {
+    const parted = sharedStart(a, b) + 0.5;
+    const runsA = along(a).filter((r) => r.to > parted);
+    const last = along(b)
+      .map((r, i) => ({ r, i }))
+      .filter(({ r }) => r.to > parted)
+      .flatMap(({ r, i }) =>
+        runsA.flatMap((t) => {
+          const axis = vertical(r.a, r.b) && vertical(t.a, t.b) && Math.abs(r.a.x - t.a.x) < 0.5 ? "y" : horizontal(r.a, r.b) && horizontal(t.a, t.b) && Math.abs(r.a.y - t.a.y) < 0.5 ? "x" : undefined;
+          if (axis === undefined) return [];
+          // Only the part of each after they parted counts.
+          const clip = (run: typeof r): readonly [number, number] => {
+            const length = run.to - run.from;
+            const start = run.a[axis] + ((run.b[axis] - run.a[axis]) * Math.max(0, parted - run.from)) / length;
+            return [Math.min(start, run.b[axis]), Math.max(start, run.b[axis])];
+          };
+          const [low, high] = [Math.max(clip(r)[0], clip(t)[0]), Math.min(clip(r)[1], clip(t)[1])];
+          if (high - low <= 1) return [];
+          // The end of the shared stretch that `b` reaches last.
+          const at = r.b[axis] > r.a[axis] ? high : low;
+          return [{ i, t, meet: axis === "x" ? { x: at, y: r.a.y } : { x: r.a.x, y: at } }];
+        }),
+      )
+      .at(-1);
+    if (last === undefined) return undefined;
+    const led = [...a.slice(0, a.indexOf(last.t.a) + 1), last.meet, ...b.slice(last.i + 1)];
+    return [...simplified(led.filter((p, i) => i === 0 || Math.hypot(p.x - led[i - 1]!.x, p.y - led[i - 1]!.y) > 1e-6))];
+  };
+  for (const fan of fansOf(model)) {
+    for (let pass = 0; pass < fan.length; pass += 1) {
+      let changed = false;
+      for (const b of fan) {
+        for (const a of fan) {
+          const [routeA, routeB] = [routes.get(a.index), routes.get(b.index)];
+          if (a === b || routeA === undefined || routeB === undefined || routeA.length < 2 || routeB.length < 2) continue;
+          const led = rejoined(routeA, routeB);
+          if (led === undefined) continue;
+          routes.set(b.index, led);
+          changed = true;
+        }
+      }
+      if (!changed) break;
+    }
   }
 };
 
@@ -2197,7 +2468,34 @@ const STATE_KINDS: typeof SHAPE_KINDS = [
   { label: "Note", glyph: "note", shapes: ["note"] },
 ];
 
+/** What each of a class diagram's lines says, by the mark it ends in and whether it is dashed. */
+const RELATIONS: ReadonlyArray<{ readonly head: FlowHead; readonly dashed: boolean; readonly label: string }> = [
+  { head: "triangle", dashed: false, label: "Inheritance" },
+  { head: "triangle", dashed: true, label: "Realization" },
+  { head: "diamond", dashed: false, label: "Composition · owns" },
+  { head: "diamondHollow", dashed: false, label: "Aggregation · has" },
+  { head: "open", dashed: false, label: "Association" },
+  { head: "open", dashed: true, label: "Dependency · uses" },
+  { head: "none", dashed: false, label: "Link" },
+  { head: "none", dashed: true, label: "Dashed link" },
+];
+
+const classLegendItems = (model: FlowchartModel): ReadonlyArray<Omit<FlowLegendItem, "x" | "y">> => {
+  const lines = model.edges.filter((e) => e.note === undefined);
+  const drawn = (r: (typeof RELATIONS)[number]): boolean =>
+    lines.some((e) => (e.stroke === "dotted") === r.dashed && [e.headStart, e.headEnd].some((h) => h === r.head) && (r.head !== "none" || e.headStart === e.headEnd));
+  const kinds = RELATIONS.filter(drawn);
+  return [
+    ...(model.nodes.some((n) => n.role === "focal") ? [{ kind: "focal-node" as const, label: "Focal class" }] : []),
+    // A plain line needs no telling apart unless there are other kinds beside it.
+    ...(kinds.some((k) => k.head !== "none") ? kinds.map((k) => ({ kind: "relation" as const, head: k.head, dashed: k.dashed, label: k.label })) : []),
+    ...(lines.some((e) => e.focal) ? [{ kind: "focal-edge" as const, label: "Focal relation" }] : []),
+    ...(model.nodes.some((n) => n.shape === "note") ? [{ kind: "shape" as const, shape: "note" as const, label: "Note" }] : []),
+  ];
+};
+
 const legendItemsFor = (model: FlowchartModel, edges: ReadonlyArray<PositionedFlowEdge>): ReadonlyArray<Omit<FlowLegendItem, "x" | "y">> => {
+  if (model.kind === "class") return classLegendItems(model);
   const state = model.kind === "state";
   const visible = model.edges.filter((e) => e.stroke !== "invisible" && e.note === undefined);
   const items: Array<Omit<FlowLegendItem, "x" | "y">> = [];

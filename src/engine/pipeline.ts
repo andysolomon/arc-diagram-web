@@ -1,18 +1,22 @@
 import { Effect } from "effect";
+import { normalizeClassModel } from "./diagrams/class/normalize.ts";
 import { buildErMxFile } from "./diagrams/er/drawio.ts";
 import { layoutErDiagram, type ErLayout } from "./diagrams/er/layout.ts";
 import type { ErModel } from "./diagrams/er/model.ts";
 import { normalizeErModel } from "./diagrams/er/normalize.ts";
+import { erTextScene } from "./diagrams/er/text.ts";
 import { erCuratedView } from "./diagrams/er/view.ts";
 import { buildFlowchartMxFile } from "./diagrams/flowchart/drawio.ts";
 import { layoutFlowchart, type FlowchartLayout } from "./diagrams/flowchart/layout.ts";
 import type { FlowchartModel } from "./diagrams/flowchart/model.ts";
 import { normalizeFlowchartModel } from "./diagrams/flowchart/normalize.ts";
+import { flowchartTextScene } from "./diagrams/flowchart/text.ts";
 import { flowchartCuratedView } from "./diagrams/flowchart/view.ts";
 import { buildSequenceMxFile } from "./diagrams/sequence/drawio.ts";
 import { layoutSequenceDiagram, type SequenceLayout } from "./diagrams/sequence/layout.ts";
 import type { SequenceDiagramModel } from "./diagrams/sequence/model.ts";
 import { normalizeSequenceModel } from "./diagrams/sequence/normalize.ts";
+import { sequenceTextScene } from "./diagrams/sequence/text.ts";
 import {
   buildSequenceDarkCss,
   renderSequenceSvgView,
@@ -20,7 +24,6 @@ import {
 } from "./diagrams/sequence/view.ts";
 import type { CuratedView } from "./diagrams/shared/svg.ts";
 import { normalizeStateModel } from "./diagrams/state/normalize.ts";
-import type { CuratedEngine } from "./engine.ts";
 import type { ArcDiagramError } from "./errors.ts";
 import { buildFallbackMxFile, embedDrawioContent } from "./export/drawio.ts";
 import { renderDiagramHtml } from "./export/html.ts";
@@ -36,6 +39,7 @@ import {
   type ResolvedTheme,
   type ThemeName,
 } from "./themes.ts";
+import type { Charset } from "./text/grid.ts";
 
 export interface LiveRenderOptions {
   readonly theme: ThemeName;
@@ -60,9 +64,7 @@ export interface RenderedSequenceResult {
   readonly warnings: ReadonlyArray<string>;
 }
 
-export interface RenderedFlowchartResult {
-  readonly kind: "flowchart";
-  readonly engine: "curated-flowchart" | "curated-state";
+interface RenderedFlowLayout {
   readonly diagramType: string;
   readonly renderer: "curated";
   readonly title: string;
@@ -74,6 +76,17 @@ export interface RenderedFlowchartResult {
   readonly width: number;
   readonly height: number;
   readonly warnings: ReadonlyArray<string>;
+}
+
+export interface RenderedFlowchartResult extends RenderedFlowLayout {
+  readonly kind: "flowchart";
+  readonly engine: "curated-flowchart" | "curated-state";
+}
+
+/** Laid out as a flowchart is, but the canvas can't edit it. */
+export interface RenderedClassResult extends RenderedFlowLayout {
+  readonly kind: "class";
+  readonly engine: "curated-class";
 }
 
 export interface RenderedErResult {
@@ -110,10 +123,11 @@ export interface RenderedFallbackResult {
 export type RenderedDiagram =
   | RenderedSequenceResult
   | RenderedFlowchartResult
+  | RenderedClassResult
   | RenderedErResult
   | RenderedFallbackResult;
 
-const sequenceCuratedView = (props: SequenceSvgProps): CuratedView => ({
+export const sequenceCuratedView = (props: SequenceSvgProps): CuratedView => ({
   componentName: "ArcSequenceSvg",
   render: (h) => renderSequenceSvgView(h, props),
   darkCss: buildSequenceDarkCss,
@@ -127,10 +141,18 @@ const isFlowchartType = (diagramType: string): boolean =>
 const isStateType = (diagramType: string): boolean =>
   diagramType === "stateDiagram" || diagramType === "state";
 
+/** The engine and the normalizer for the types that share the flowchart layout. */
+const flowVariant = (diagramType: string) => {
+  if (isFlowchartType(diagramType)) return { engine: "curated-flowchart", normalize: normalizeFlowchartModel } as const;
+  if (isStateType(diagramType)) return { engine: "curated-state", normalize: normalizeStateModel } as const;
+  if (diagramType === "classDiagram") return { engine: "curated-class", normalize: normalizeClassModel } as const;
+  return undefined;
+};
+
 /**
  * Live browser rendering pipeline:
  * 1. Parses Mermaid via mermaid.js (`prepareMermaid`).
- * 2. Renders Sequence, Flowchart, State, and ER diagrams through the curated Arc engines.
+ * 2. Renders Sequence, Flowchart, State, Class, and ER diagrams through the curated Arc engines.
  * 3. Automatically falls back to themed mermaid.js rendering whenever a diagram type is not
  *    curated or a curated normalizer/layout declines.
  */
@@ -184,12 +206,9 @@ export const renderLiveDiagram = (
       fallbackReason = normalized.failure.reason;
     }
 
-    if (isFlowchartType(prepared.diagramType) || isStateType(prepared.diagramType)) {
-      const isState = isStateType(prepared.diagramType);
-      const engine: Extract<CuratedEngine, "curated-flowchart" | "curated-state"> = isState
-        ? "curated-state"
-        : "curated-flowchart";
-      const normalize = isState ? normalizeStateModel : normalizeFlowchartModel;
+    const flow = flowVariant(prepared.diagramType);
+    if (flow !== undefined) {
+      const { engine, normalize } = flow;
 
       const attempt = yield* Effect.result(
         Effect.gen(function* () {
@@ -217,8 +236,7 @@ export const renderLiveDiagram = (
             mermaidSource: prepared.source,
           });
           return {
-            kind: "flowchart",
-            engine,
+            ...(engine === "curated-class" ? ({ kind: "class", engine } as const) : ({ kind: "flowchart", engine } as const)),
             diagramType: prepared.diagramType,
             renderer: "curated",
             title: model.title,
@@ -230,7 +248,7 @@ export const renderLiveDiagram = (
             width: layout.width,
             height: layout.height,
             warnings: [...prepared.warnings, ...warnings],
-          } satisfies RenderedFlowchartResult;
+          } satisfies RenderedFlowchartResult | RenderedClassResult;
         }),
       );
 
@@ -317,6 +335,25 @@ export const renderLiveDiagram = (
     } satisfies RenderedFallbackResult;
   });
 
+/**
+ * The diagram in characters: plain, or in the theme's colors as ANSI escapes. Undefined for a
+ * diagram that mermaid.js drew, which has no layout to draw from.
+ */
+export const renderDiagramText = (
+  rendered: RenderedDiagram,
+  options: { readonly charset: Charset; readonly color: boolean },
+): string | undefined => {
+  if (rendered.kind === "fallback") return undefined;
+  const scene =
+    rendered.kind === "sequence"
+      ? sequenceTextScene(rendered.layout, rendered.theme)
+      : rendered.kind !== "er"
+        ? flowchartTextScene(rendered.model, rendered.layout, rendered.theme)
+        : erTextScene(rendered.layout, rendered.theme);
+  const { paper, ink } = rendered.theme.tokens;
+  return scene.render({ charset: options.charset, ...(options.color ? { color: { paper, ink } } : {}) });
+};
+
 export interface ExportArtifacts {
   readonly svg: string;
   readonly autoSvg: string;
@@ -386,7 +423,7 @@ export const buildExportArtifacts = (
       };
     }
 
-    if (rendered.kind === "flowchart") {
+    if (rendered.kind === "flowchart" || rendered.kind === "class") {
       const autoView = flowchartCuratedView({
         model: rendered.model,
         layout: rendered.layout,

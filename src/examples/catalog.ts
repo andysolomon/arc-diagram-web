@@ -13,7 +13,7 @@ export interface DiagramExample {
 
 /**
  * Curated examples spanning 12 Mermaid diagram types.
- * Sequence, Flowchart, State, and ER diagrams render through the curated Arc engines;
+ * Sequence, Flowchart, State, Class, and ER diagrams render through the curated Arc engines;
  * all other diagram types render live through themed mermaid.js fallback.
  */
 export const DIAGRAM_EXAMPLES: ReadonlyArray<DiagramExample> = [
@@ -366,7 +366,7 @@ export const DIAGRAM_EXAMPLES: ReadonlyArray<DiagramExample> = [
     id: "class-renderer",
     name: "Renderer pipeline",
     typeLabel: "Class",
-    curated: false,
+    curated: true,
     interactive: false,
     description: "Class hierarchy for parser, layout, and exporters",
     source: `classDiagram

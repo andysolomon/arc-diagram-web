@@ -1,16 +1,19 @@
 import type { Html } from "effect/ui/html";
-import { actorTreatment, rgba, sideTreatment, terminalTreatment, type ActorRole, type ResolvedTheme } from "../../themes.ts";
+import { actorTreatment, entityTreatment, rgba, sideTreatment, terminalTreatment, type ActorRole, type ResolvedTheme } from "../../themes.ts";
 import { renderDotOverlay, renderDotPatternDef, type CuratedView } from "../shared/svg.ts";
+import { CARD, CARD_NAME, CARD_TAG, MEMBER_NAME, MEMBER_TYPE, cardParts } from "./card.ts";
 import {
   ARROWHEAD,
   CLUSTER_TITLE,
   EDGE_LABEL,
+  END_LABEL,
   NODE_LABEL,
   NODE_SUB,
   NODE_TAG,
   NOTE_TEXT,
   clusterTitleType,
   cylinderCap,
+  headSize,
   roundedCorner,
   shapeCornerRadius,
   shapePolygon,
@@ -19,6 +22,7 @@ import {
   type Point,
   type PositionedFlowBand,
   type PositionedFlowCluster,
+  type PositionedEndLabel,
   type PositionedFlowEdge,
   type PositionedFlowNode,
   type Rect,
@@ -156,13 +160,37 @@ export const buildStateDarkCss = (darkTheme: ResolvedTheme): string => {
 }`;
 };
 
+/** The rules for a class diagram's cards, on top of the flowchart ones. */
+export const buildClassDarkCss = (darkTheme: ResolvedTheme): string => {
+  const t = darkTheme.tokens;
+  const roleRules = ALL_ROLES.map((role) => {
+    const tr = entityTreatment(darkTheme, role);
+    return [
+      `  .arc-card-fill-${role} { fill: ${tr.fill}; }`,
+      `  .arc-card-header-${role} { fill: ${tr.header}; }`,
+      `  .arc-card-line-${role} { stroke: ${tr.stroke}; }`,
+      `  .arc-card-tag-${role} { fill: ${tr.tag}; }`,
+    ].join("\n");
+  }).join("\n");
+  return `${buildStateDarkCss(darkTheme)}
+@media (prefers-color-scheme: dark) {
+  .arc-card-rule { stroke: ${t.rule}; }
+  .arc-member-name { fill: ${t.ink}; }
+  .arc-member-type, .arc-member-visibility { fill: ${t.muted}; }
+${roleRules}
+}`;
+};
+
 // ---------------------------------------------------------------- markers
 
 const markerId = (head: Exclude<FlowHead, "none">, tone: Tone, atStart: boolean): string =>
   `arc-fc-${head}-${tone}${atStart ? "-start" : ""}`;
 
-/** Arrow, circle and cross ends in each tone, sized in canvas units so thick edges keep them. */
-const renderMarkers = <M>(h: Html.H<M>, theme: ResolvedTheme) =>
+/**
+ * Arrow, circle and cross ends in each tone, sized in canvas units so thick edges keep them. A
+ * class diagram has its own marks as well.
+ */
+const renderMarkers = <M>(h: Html.H<M>, theme: ResolvedTheme, forClasses: boolean) =>
   TONES.flatMap((tone) => {
     const c = toneColor(tone, theme);
     const base = { markerUnits: "userSpaceOnUse", orient: "auto" } as const;
@@ -176,6 +204,46 @@ const renderMarkers = <M>(h: Html.H<M>, theme: ResolvedTheme) =>
       h.marker
         .attrs({ ...base, id: markerId("arrow", tone, true), ...size, refX: "0", refY })
         .children(h.polygon.attrs({ class: `arc-marker-fill-${tone}`, points: `${length} 0, 0 ${width / 2}, ${length} ${width}`, fill: c })),
+      ...(forClasses ? [false, true] : []).map((atStart) =>
+        h.marker
+          .attrs({ ...base, id: markerId("open", tone, atStart), ...size, refX: atStart ? "0.6" : String(length - 0.6), refY })
+          .children(
+            h.polyline.attrs({
+              class: `arc-marker-stroke-${tone}`,
+              points: atStart ? `${length} 0.6, 0.6 ${width / 2}, ${length} ${width - 0.6}` : `0 0.6, ${length - 0.6} ${width / 2}, 0 ${width - 0.6}`,
+              fill: "none",
+              stroke: c,
+              "stroke-width": "1.2",
+              "stroke-linejoin": "round",
+              "stroke-linecap": "round",
+            }),
+          ),
+      ),
+      // The marks of a class diagram, each with its point on the class it is about.
+      ...(forClasses ? (["triangle", "diamond", "diamondHollow"] as const) : []).flatMap((head) =>
+        [false, true].map((atStart) => {
+          const { length: l, width: w } = headSize(head);
+          const tip = atStart ? 0 : l;
+          const far = atStart ? l : 0;
+          const points =
+            head === "triangle"
+              ? `${far} 0.6, ${tip} ${w / 2}, ${far} ${w - 0.6}`
+              : `${far} ${w / 2}, ${l / 2} 0.6, ${tip} ${w / 2}, ${l / 2} ${w - 0.6}`;
+          const hollow = head !== "diamond";
+          return h.marker
+            .attrs({ ...base, id: markerId(head, tone, atStart), markerWidth: String(l), markerHeight: String(w), refX: String(tip), refY: String(w / 2) })
+            .children(
+              h.polygon.attrs({
+                class: hollow ? `arc-marker-hollow arc-marker-stroke-${tone}` : `arc-marker-fill-${tone} arc-marker-stroke-${tone}`,
+                points,
+                fill: hollow ? theme.tokens.paper : c,
+                stroke: c,
+                "stroke-width": "1.2",
+                "stroke-linejoin": "round",
+              }),
+            );
+        }),
+      ),
       // A circle or cross sits wholly outside its node at either end of a line.
       ...[false, true].flatMap((atStart) => [
         h.marker
@@ -378,6 +446,27 @@ const renderEdgeLabel = <M>(h: Html.H<M>, e: PositionedFlowEdge, layout: Flowcha
   );
 };
 
+/** The number at one end of a class's relation. */
+const renderEndLabel = <M>(h: Html.H<M>, e: PositionedFlowEdge, label: PositionedEndLabel, end: "start" | "end", theme: ResolvedTheme) => {
+  const tone = edgeTone(e.edge);
+  return h.svgText
+    .attrs({
+      class: `arc-edge-text-${tone}`,
+      "data-edge-end": `${e.edge.index}-${end}`,
+      x: String(label.anchor === "start" ? label.x : label.x + label.width),
+      y: String(label.y + 9),
+      fill: toneColor(tone, theme),
+      "font-size": String(END_LABEL.size),
+      "font-family": theme.fonts.mono,
+      "text-anchor": label.anchor,
+    })
+    .children(label.text);
+};
+
+/** Text set at a slant, as an abstract class or method is. No italic is embedded, so it is drawn. */
+const SLANT = 12;
+const slanted = (x: number, y: number): Record<string, string> => ({ transform: `translate(${x} ${y}) skewX(-${SLANT})`, x: "0", y: "0" });
+
 /** The shape outline, as SVG elements with the given class and paint. */
 const shapeElements = <M>(
   h: Html.H<M>,
@@ -463,8 +552,100 @@ const stateMark = <M>(h: Html.H<M>, n: PositionedFlowNode, theme: ResolvedTheme)
   }
 };
 
+/** A class: its name over its attributes and methods, drawn as an entity's card is. */
+const renderCard = <M>(h: Html.H<M>, n: PositionedFlowNode, theme: ResolvedTheme) => {
+  const t = theme.tokens;
+  const { node } = n;
+  const role = node.role;
+  const tr = entityTreatment(theme, role);
+  const parts = cardParts(node, n);
+  const r = CARD.radius;
+  const right = n.x + n.width;
+  const under = parts.headerBottom;
+  const box = { x: String(n.x), y: String(n.y), width: String(n.width), height: String(n.height), rx: String(r) };
+  const nameY = n.y + CARD.header / 2 + 4.5;
+  const memberText = (cls: string, x: number, cy: number, size: number, fill: string, text: string, extra: Record<string, string> = {}) =>
+    h.svgText.attrs({ class: cls, x: String(x), y: String(cy + 3.5), fill, "font-size": String(size), "font-family": theme.fonts.mono, ...extra }).children(text);
+  const group = h.g
+    .attrs({
+      "data-node-id": node.id,
+      "data-node-role": role,
+      "data-node-shape": node.shape,
+      ...(node.tooltip !== undefined ? { "aria-label": node.tooltip } : {}),
+    })
+    .children(
+      h.rect.attrs({ class: "arc-node-paper", ...box, fill: t.paper }),
+      h.rect.attrs({ class: `arc-card-fill-${role}`, ...box, fill: tr.fill }),
+      // Only the top corners are round when there are rows under the name.
+      parts.sections.length === 0
+        ? h.rect.attrs({ class: `arc-card-header-${role}`, ...box, fill: tr.header })
+        : h.path.attrs({
+            class: `arc-card-header-${role}`,
+            d: `M ${n.x} ${under} L ${n.x} ${n.y + r} A ${r} ${r} 0 0 1 ${n.x + r} ${n.y} L ${right - r} ${n.y} A ${r} ${r} 0 0 1 ${right} ${n.y + r} L ${right} ${under} Z`,
+            fill: tr.header,
+          }),
+      ...parts.sections.map((s) =>
+        h.line.attrs({ class: "arc-card-rule", x1: String(n.x), y1: String(s.top), x2: String(right), y2: String(s.top), stroke: t.rule, "stroke-width": "1" }),
+      ),
+      h.rect.attrs({
+        class: `arc-card-line-${role}`,
+        ...box,
+        fill: "none",
+        stroke: tr.stroke,
+        "stroke-width": role === "focal" ? "1.4" : "1",
+        ...(tr.strokeDasharray !== undefined ? { "stroke-dasharray": tr.strokeDasharray } : {}),
+      }),
+      h.svgText
+        .attrs({
+          class: "arc-node-name",
+          x: String(n.x + CARD.pad),
+          y: String(nameY),
+          fill: t.ink,
+          "font-size": String(CARD_NAME.size),
+          "font-weight": "600",
+          "font-family": theme.fonts.sans,
+          ...(node.card?.isAbstract === true ? slanted(n.x + CARD.pad, nameY) : {}),
+        })
+        .children(node.label),
+      ...(node.tag !== undefined
+        ? [
+            h.svgText
+              .attrs({
+                class: `arc-card-tag-${role}`,
+                x: String(right - CARD.pad),
+                y: String(nameY - 1),
+                fill: tr.tag,
+                "font-size": String(CARD_TAG.size),
+                "font-family": theme.fonts.mono,
+                "text-anchor": "end",
+                "letter-spacing": `${CARD_TAG.spacing}em`,
+              })
+              .children(node.tag),
+          ]
+        : []),
+      ...parts.sections.flatMap((s) =>
+        s.rows.map(({ member, cy }) =>
+          h.g.attrs({ "data-member": member.name }).children(
+            ...(member.visibility !== undefined
+              ? [memberText("arc-member-visibility", n.x + CARD.pad, cy, MEMBER_NAME.size, t.muted, member.visibility)]
+              : []),
+            memberText("arc-member-name", parts.nameX, cy, MEMBER_NAME.size, t.ink, member.name, {
+              ...(member.isStatic ? { "text-decoration": "underline" } : {}),
+              ...(member.isAbstract ? slanted(parts.nameX, cy + 3.5) : {}),
+            }),
+            ...(member.type !== undefined
+              ? [memberText("arc-member-type", right - CARD.pad, cy, MEMBER_TYPE.size, t.muted, member.type, { "text-anchor": "end" })]
+              : []),
+          ),
+        ),
+      ),
+    );
+  return node.link !== undefined ? h.a.attrs({ href: node.link }).children(group) : group;
+};
+
 const renderNode = <M>(h: Html.H<M>, n: PositionedFlowNode, theme: ResolvedTheme) => {
   const t = theme.tokens;
+  if (n.node.shape === "card") return renderCard(h, n, theme);
   const mark = stateMark(h, n, theme);
   if (mark !== undefined) {
     return h.g.attrs({ "data-node-id": n.node.id, "data-node-shape": n.node.shape }).children(
@@ -634,6 +815,20 @@ const renderLegendItem = <M>(h: Html.H<M>, item: FlowLegendItem, theme: Resolved
     ];
   };
   switch (item.kind) {
+    case "relation": {
+      const attrs: Record<string, string> = {
+        class: "arc-edge-muted",
+        x1: String(item.x),
+        y1: String(item.y),
+        x2: String(item.x + 32),
+        y2: String(item.y),
+        stroke: toneColor("muted", theme),
+        "stroke-width": "1.2",
+      };
+      if (item.dashed === true) attrs["stroke-dasharray"] = "4,4";
+      if (item.head !== undefined && item.head !== "none") attrs["marker-end"] = `url(#${markerId(item.head, "muted", false)})`;
+      return h.g(h.line.attrs(attrs), label);
+    }
     case "shape":
       return h.g(...glyph(item.shape!, item.stage), label);
     case "focal-node":
@@ -671,7 +866,7 @@ export const renderFlowchartSvgView = <M>(h: Html.H<M>, props: FlowchartSvgProps
       "data-arc-mode": adaptiveDarkTheme !== undefined ? "auto" : theme.mode,
     })
     .children(
-      h.defs(...(dots ? [renderDotPatternDef(h, theme)] : []), ...renderMarkers(h, theme)),
+      h.defs(...(dots ? [renderDotPatternDef(h, theme)] : []), ...renderMarkers(h, theme, model.kind === "class")),
       h.rect.attrs({ class: "arc-bg", width: String(layout.width), height: String(layout.height), fill: t.paper }),
       ...(dots ? [renderDotOverlay(h, layout.width, layout.height)] : []),
       ...(layout.bands ?? []).map((b) => renderBand(h, b, theme)),
@@ -679,6 +874,10 @@ export const renderFlowchartSvgView = <M>(h: Html.H<M>, props: FlowchartSvgProps
       ...(layout.dividers ?? []).map((d) => renderDivider(h, d, theme)),
       ...visible.map((e) => renderEdge(h, e, theme)),
       ...visible.filter((e) => e.label !== undefined).map((e) => renderEdgeLabel(h, e, layout, theme)),
+      ...visible.flatMap((e) => [
+        ...(e.startLabel !== undefined ? [renderEndLabel(h, e, e.startLabel, "start", theme)] : []),
+        ...(e.endLabel !== undefined ? [renderEndLabel(h, e, e.endLabel, "end", theme)] : []),
+      ]),
       ...(layout.bands ?? []).map((b) => renderBandTitle(h, b, theme)),
       ...layout.clusters.map((c) => renderClusterTitle(h, c, model, theme)),
       ...layout.nodes.map((n) => renderNode(h, n, theme)),
@@ -714,7 +913,7 @@ export const renderFlowchartSvgView = <M>(h: Html.H<M>, props: FlowchartSvgProps
 
 /** The flowchart or state diagram as a `CuratedView`, for the SVG and HTML exporters. */
 export const flowchartCuratedView = (props: FlowchartSvgProps): CuratedView => ({
-  componentName: props.model.kind === "state" ? "ArcStateSvg" : "ArcFlowchartSvg",
+  componentName: { flowchart: "ArcFlowchartSvg", state: "ArcStateSvg", class: "ArcClassSvg" }[props.model.kind],
   render: (h) => renderFlowchartSvgView(h, props),
-  darkCss: props.model.kind === "state" ? buildStateDarkCss : buildFlowchartDarkCss,
+  darkCss: { flowchart: buildFlowchartDarkCss, state: buildStateDarkCss, class: buildClassDarkCss }[props.model.kind],
 });

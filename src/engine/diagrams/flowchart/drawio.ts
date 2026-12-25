@@ -1,8 +1,10 @@
 import { solidOver as solid } from "../../contrast.ts";
-import { rgba, type ResolvedTheme } from "../../themes.ts";
+import { entityTreatment, rgba, type ResolvedTheme } from "../../themes.ts";
+import { CARD, CARD_NAME, CARD_TAG, MEMBER_NAME, MEMBER_TYPE, cardParts } from "./card.ts";
 import {
   CLUSTER_TITLE,
   EDGE_LABEL,
+  END_LABEL,
   NODE_LABEL,
   NODE_SUB,
   NODE_TAG,
@@ -40,6 +42,7 @@ const shapeStyle = (n: PositionedFlowNode): string => {
     case "stadium":
     case "bar":
     case "note":
+    case "card":
       // With absoluteArcSize, arcSize is the corner's diameter.
       return `rounded=1;absoluteArcSize=1;arcSize=${num(2 * shapeCornerRadius(n.node.shape, n.width, n.height))};`;
     case "diamond":
@@ -94,6 +97,10 @@ const ARROWS: Record<FlowHead, readonly [arrow: string, fill: 0 | 1]> = {
   arrow: ["block", 1],
   circle: ["oval", 0],
   cross: ["cross", 0],
+  open: ["open", 0],
+  triangle: ["block", 0],
+  diamond: ["diamond", 1],
+  diamondHollow: ["diamond", 0],
   none: ["none", 0],
 };
 
@@ -172,7 +179,80 @@ export const buildFlowchartMxFile = (
     );
   }
 
+  /** A class: a list container with a row per member, so the rows stay rows when it is edited. */
+  const cardCells = (n: PositionedFlowNode): void => {
+    const look = entityTreatment(theme, n.node.role);
+    const card = solid(look.fill, t.paper);
+    const header = solid(look.header, card);
+    const id = nodeId(n.node.id);
+    const at = placed(n, containerOf(n));
+    const parts = cardParts(n.node, n);
+    const mono = (text: string, size: number, color: string): string =>
+      `<font face="${MONO}" color="${color}" style="font-size: ${size}px;">${escapeXml(text)}</font>`;
+    const text = (cell: string, parent: string, box: string, html: string, style: string): string =>
+      `<mxCell id="${cell}" value="${escapeXml(html)}" style="text;html=1;verticalAlign=middle;spacing=0;overflow=hidden;fillColor=none;strokeColor=none;${style}" vertex="1" parent="${parent}"><mxGeometry ${box} as="geometry"/></mxCell>`;
+    const name = n.node.card?.isAbstract === true ? `<b><i>${escapeXml(n.node.label)}</i></b>` : `<b>${escapeXml(n.node.label)}</b>`;
+    const { link, tooltip } = n.node;
+    const style =
+      `swimlane;html=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=${CARD.pad};fontStyle=0;` +
+      `startSize=${CARD.header};horizontal=1;container=1;collapsible=0;childLayout=stackLayout;horizontalStack=0;resizeParent=1;resizeParentMax=0;resizeLast=0;` +
+      `rounded=1;absoluteArcSize=1;arcSize=${2 * CARD.radius};fillColor=${header};swimlaneFillColor=${card};strokeColor=${solid(look.stroke, t.paper)};` +
+      `strokeWidth=${n.node.role === "focal" ? "1.4" : "1"};${look.strokeDasharray !== undefined ? `dashed=1;dashPattern=${look.strokeDasharray.replaceAll(",", " ")};` : ""}` +
+      `fontColor=${solid(t.ink, header)};fontSize=${CARD_NAME.size};fontFamily=${SANS};`;
+    const extras = (link !== undefined ? ` link="${escapeXml(link)}"` : "") + (tooltip !== undefined ? ` tooltip="${escapeXml(tooltip)}"` : "");
+    cells.push(
+      extras === ""
+        ? `<mxCell id="${id}" value="${escapeXml(name)}" style="${style}" vertex="1" parent="${at.parent}">${at.geometry}</mxCell>`
+        : `<UserObject id="${id}" label="${escapeXml(name)}"${extras}><mxCell style="${style}" vertex="1" parent="${at.parent}">${at.geometry}</mxCell></UserObject>`,
+    );
+    const half = n.width / 2 - CARD.pad;
+    if (n.node.tag !== undefined) {
+      // Placed against the right side, so it stays there when the card is made wider.
+      cells.push(
+        `<mxCell id="${id}-tag" value="${escapeXml(mono(n.node.tag, CARD_TAG.size, solid(look.tag, header)))}" style="text;html=1;align=right;verticalAlign=middle;spacing=0;fillColor=none;strokeColor=none;movable=0;" vertex="1" connectable="0" parent="${id}">` +
+          `<mxGeometry x="1" width="${num(half)}" height="${CARD.header}" relative="1" as="geometry">${mxPoint({ x: -half - CARD.pad, y: 0 }, "offset")}</mxGeometry></mxCell>`,
+      );
+    }
+    let k = 0;
+    for (const [i, section] of parts.sections.entries()) {
+      for (const [j, { member, cy }] of section.rows.entries()) {
+        const row = `${id}-m${k++}`;
+        // A section's first and last rows take its padding, so the rows stack to the card's height.
+        const top = j === 0 ? section.top : cy - CARD.row / 2;
+        const bottom = j === section.rows.length - 1 ? cy + CARD.row / 2 + CARD.sectionPad : cy + CARD.row / 2;
+        const shown = `${member.isStatic ? "<u>" : ""}${member.isAbstract ? "<i>" : ""}${mono(member.name, MEMBER_NAME.size, solid(t.ink, card))}${member.isAbstract ? "</i>" : ""}${member.isStatic ? "</u>" : ""}`;
+        const named = member.visibility !== undefined ? `${mono(member.visibility, MEMBER_NAME.size, solid(t.muted, card))}&nbsp;${shown}` : shown;
+        cells.push(
+          text(
+            row,
+            id,
+            `y="${num(top - n.y)}" width="${num(n.width)}" height="${num(bottom - top)}"`,
+            named,
+            `align=left;spacingLeft=${CARD.pad};container=1;collapsible=0;connectable=0;fontFamily=${SANS};` +
+              // The rule over a section after the first; the header draws its own.
+              (i > 0 && j === 0 ? `strokeColor=${solid(t.rule, card)};shape=partialRectangle;top=1;left=0;right=0;bottom=0;` : ""),
+          ),
+        );
+        if (member.type !== undefined) {
+          cells.push(
+            text(
+              `${row}-t`,
+              row,
+              `x="${num(n.width / 2)}" width="${num(n.width / 2 - CARD.pad)}" height="${num(bottom - top)}"`,
+              mono(member.type, MEMBER_TYPE.size, solid(t.muted, card)),
+              "align=right;connectable=0;",
+            ),
+          );
+        }
+      }
+    }
+  };
+
   for (const n of layout.nodes) {
+    if (n.node.shape === "card") {
+      cardCells(n);
+      continue;
+    }
     const mark = markStyle(n, theme);
     if (mark !== undefined) {
       const at = placed(n, containerOf(n));
@@ -236,6 +316,15 @@ export const buildFlowchartMxFile = (
     const bends = e.points.slice(1, -1);
     const mid = midpoint(e.points);
     const label = e.label;
+    // A number is a label of its own on the line, at the end it is about.
+    const numbered = ([["s", e.startLabel, start, -1], ["t", e.endLabel, end, 1]] as const).flatMap(([suffix, l, tip, along]) =>
+      l === undefined
+        ? []
+        : [
+            `<mxCell id="e-${e.edge.index}-${suffix}" value="${escapeXml(escapeXml(l.text))}" style="edgeLabel;html=1;align=center;verticalAlign=middle;resizable=0;points=[];labelBackgroundColor=none;fontColor=${color};fontSize=${END_LABEL.size};fontFamily=${MONO};" vertex="1" connectable="0" parent="e-${e.edge.index}">` +
+              `<mxGeometry x="${along}" relative="1" as="geometry">${mxPoint({ x: l.x + l.width / 2 - tip.x, y: l.y + l.height / 2 - tip.y }, "offset")}</mxGeometry></mxCell>`,
+          ],
+    );
     return (
       `<mxCell id="e-${e.edge.index}" value="${label !== undefined ? escapeXml(escapeXml(label.text)) : ""}" style="${style}" edge="1" parent="1" source="${from.cell}" target="${to.cell}">` +
       `<mxGeometry relative="1" as="geometry">` +
@@ -243,7 +332,8 @@ export const buildFlowchartMxFile = (
       (label !== undefined
         ? mxPoint({ x: label.x + label.width / 2 - mid.x, y: label.y + label.height / 2 - mid.y }, "offset")
         : "") +
-      `</mxGeometry></mxCell>`
+      `</mxGeometry></mxCell>` +
+      numbered.join("")
     );
   };
   for (const e of layout.edges) if (e.points.length > 1) cells.push(renderEdge(e));

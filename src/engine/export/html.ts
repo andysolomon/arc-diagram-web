@@ -4,6 +4,7 @@ import { Html, HtmlHead, HtmlServer } from "effect/ui/html";
 import type { CuratedView } from "../diagrams/shared/svg.ts";
 import type { RenderEngine } from "../engine.ts";
 import { DiagramRenderError } from "../errors.ts";
+import { pageFontCss } from "./fonts.ts";
 import { buildMermaidFallbackDarkCss } from "../parser/mermaid.ts";
 import type { ResolvedTheme } from "../themes.ts";
 
@@ -37,7 +38,7 @@ const buildPageCss = (
         }`
       : "";
 
-  return `*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  return `${theme.fonts.embedded ? `${pageFontCss()}\n` : ""}*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 :root {
   color-scheme: ${adaptiveDarkTheme !== undefined ? "light dark" : theme.mode};
   --arc-paper: ${t.paper};

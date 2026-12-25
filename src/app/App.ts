@@ -896,6 +896,7 @@ const RenderEngineSchema = Schema.Literals([
   "curated-flowchart",
   "curated-state",
   "curated-er",
+  "curated-class",
   "mermaid-fallback",
 ]);
 const ActorRoleSchema = Schema.Literals([
@@ -1177,6 +1178,10 @@ type Msg = typeof Message.Type;
 const resolveEffectiveMode = (polarity: Model["polarity"], systemDark: boolean): ColorMode =>
   polarity === "auto" ? (systemDark ? "dark" : "light") : polarity;
 
+/** Which editing canvas a diagram gets. A class diagram is drawn like a fallback: only its Mermaid is edited. */
+const canvasKind = (rendered: RenderedDiagram | undefined): Model["renderedKind"] =>
+  rendered === undefined || rendered.kind === "class" ? "fallback" : rendered.kind;
+
 const RenderCommand = Command.make(
   "RenderDiagram",
   {
@@ -1196,10 +1201,10 @@ const RenderCommand = Command.make(
           latestRenderedDiagram = rendered;
           return Message.CompletedRender({
             ok: true,
-            renderedKind: rendered.kind,
+            renderedKind: canvasKind(rendered),
             engine: rendered.engine,
             diagramType: rendered.diagramType,
-            interactive: rendered.kind !== "fallback",
+            interactive: canvasKind(rendered) !== "fallback",
             width: rendered.width,
             height: rendered.height,
             warnings: [...rendered.warnings],
@@ -1209,11 +1214,10 @@ const RenderCommand = Command.make(
         onFailure: (err) =>
           Message.CompletedRender({
             ok: false,
-            renderedKind: latestRenderedDiagram?.kind ?? "fallback",
+            renderedKind: canvasKind(latestRenderedDiagram),
             engine: latestRenderedDiagram?.engine ?? "mermaid-fallback",
             diagramType: latestRenderedDiagram?.diagramType ?? "unknown",
-            interactive:
-              latestRenderedDiagram !== undefined && latestRenderedDiagram.kind !== "fallback",
+            interactive: canvasKind(latestRenderedDiagram) !== "fallback",
             width: latestRenderedDiagram?.width ?? 760,
             height: latestRenderedDiagram?.height ?? 440,
             warnings: [...(latestRenderedDiagram?.warnings ?? [])],
@@ -1529,7 +1533,7 @@ const getSyncedLineForSelection = (source: string, selection: CanvasSelection): 
     return idx.fragments.find((f) => f.fragmentIndex === selection.fragmentIndex)?.startLine;
   }
   if (selection._tag === "FlowNode" && latestRenderedDiagram?.kind === "flowchart") {
-    return findFlowLineForNode(source, selection.nodeId, latestRenderedDiagram.model.kind);
+    return findFlowLineForNode(source, selection.nodeId, latestRenderedDiagram.model.kind === "state" ? "state" : "flowchart");
   }
   if (selection._tag === "FlowEdge" && latestRenderedDiagram?.kind === "flowchart") {
     const edge = latestRenderedDiagram.model.edges.find((e) => e.index === selection.edgeIndex);
@@ -1565,6 +1569,8 @@ const formatEngineStatus = (model: Model): string => {
       return "Curated State · ELK layout";
     case "curated-er":
       return "Curated ER · ELK layout";
+    case "curated-class":
+      return "Curated Class · edit it as Mermaid";
     case "mermaid-fallback":
       return model.fallbackReason !== undefined
         ? `Mermaid fallback · ${model.fallbackReason}`
@@ -1582,6 +1588,8 @@ const formatEngineBadge = (model: Model, fallbackLabel: string): string => {
       return "State";
     case "curated-er":
       return "ER Diagram";
+    case "curated-class":
+      return "Class";
     case "mermaid-fallback":
       return fallbackLabel;
   }
@@ -1654,6 +1662,12 @@ const MOBILE_QUICK_SNIPPETS_BY_ENGINE: Record<
     { label: "|o..o{", text: "  A |o..o{ B : links\n" },
     { label: "entity {}", text: "  ENTITY {\n    uuid id PK\n    text name\n  }\n" },
     { label: "@arc focal", text: "  %% @arc focal-node: ENTITY\n" },
+  ],
+  "curated-class": [
+    { label: "class {}", text: "  class Name {\n    +String field\n    +method() void\n  }\n" },
+    { label: "<|--", text: "  Parent <|-- Child\n" },
+    { label: "*--", text: "  Whole *-- Part\n" },
+    { label: "-->", text: "  A --> B : uses\n" },
   ],
   "mermaid-fallback": [
     { label: "-->", text: "  A --> B\n" },

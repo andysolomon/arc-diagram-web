@@ -462,6 +462,7 @@ const renderMessageArrow = <M>(h: Html.H<M>, msg: PositionedMessage, theme: Reso
     const yBottom = msg.y + msg.selfLoopHeight;
     const pathAttrs: Record<string, string> = {
       class: `arc-msg-${tone}`,
+      "data-message-line": String(msg.index),
       d: `M ${msg.x1} ${msg.y} L ${xRight} ${msg.y} L ${xRight} ${yBottom} L ${msg.x2} ${yBottom}`,
       fill: "none",
       stroke: color,
@@ -474,6 +475,7 @@ const renderMessageArrow = <M>(h: Html.H<M>, msg: PositionedMessage, theme: Reso
 
   const lineAttrs: Record<string, string> = {
     class: `arc-msg-${tone}`,
+    "data-message-line": String(msg.index),
     x1: String(msg.x1),
     y1: String(msg.y),
     x2: String(msg.x2),
@@ -788,6 +790,7 @@ export const renderSequenceSvgView = <M>(h: Html.H<M>, props: SequenceSvgProps) 
       ...layout.actors.map((a) =>
         h.line.attrs({
           class: "arc-lifeline",
+          "data-lifeline": a.actor.id,
           x1: String(a.cx),
           y1: String(layout.lifelineTopY),
           x2: String(a.cx),
@@ -803,6 +806,7 @@ export const renderSequenceSvgView = <M>(h: Html.H<M>, props: SequenceSvgProps) 
       ...layout.activations.map((act) =>
         h.rect.attrs({
           class: "arc-activation",
+          "data-activation": act.actorId,
           x: String(act.x),
           y: String(act.y),
           width: String(act.width),
