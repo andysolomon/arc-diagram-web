@@ -1,16 +1,26 @@
 /**
- * Cloudflare Worker serving the static arc-diagram-web SPA assets.
- * Static files in ../dist are bound by Alchemy's Worker assets config.
+ * The Cloudflare Worker behind arc-diagram-web. It serves the built app from ../dist, and keeps the
+ * diagrams people share and the reviews agents ask for in D1.
  */
+import { handle } from "../src/server/api.ts";
+
 interface Env {
-  readonly ASSETS?: Fetcher;
+  readonly ASSETS: Fetcher;
+  readonly DB: D1Database;
+  readonly CREATES: RateLimit;
 }
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    if (env.ASSETS !== undefined) {
-      return env.ASSETS.fetch(request);
+    try {
+      return await handle(request, {
+        db: env.DB,
+        assets: { fetch: (r) => env.ASSETS.fetch(r) },
+        allow: async (who) => (await env.CREATES.limit({ key: who })).success,
+      });
+    } catch (cause) {
+      console.error(cause);
+      return Response.json({ error: "Something went wrong here. Try again." }, { status: 500 });
     }
-    return new Response("arc-diagram-web static assets unavailable", { status: 503 });
   },
 } satisfies ExportedHandler<Env>;

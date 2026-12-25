@@ -16,13 +16,23 @@ export default Alchemy.Stack(
     state: Cloudflare.state({ accountId: CLOUDFLARE_ACCOUNT_ID }),
   },
   Effect.gen(function* () {
+    const db = yield* Cloudflare.D1.Database("Shared", { migrations: "./migrations" });
     const app = yield* StaticSite("App", {
       name: "arc-diagram-web",
       cwd: "..",
       command: "npm run build",
       outdir: "dist",
       main: "./worker.ts",
-      assets: { notFoundHandling: "single-page-application" },
+      assets: {
+        notFoundHandling: "single-page-application",
+        // Shared diagrams and reviews come from the Worker, everything else straight from the build.
+        runWorkerFirst: ["/api/*", "/d/*", "/r/*"],
+      },
+      env: {
+        DB: db,
+        // Links and reviews made from one address, per minute
+        CREATES: Cloudflare.RateLimit("CREATES", { namespaceId: 4401, simple: { limit: 30, period: 60 } }),
+      },
       compatibility: { date: "2025-11-17" },
     });
     return { url: app.url };
