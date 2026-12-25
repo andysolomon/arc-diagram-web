@@ -1089,6 +1089,21 @@ body,
   color: var(--ui-ink);
 }
 
+/* iOS Safari scrolls the page up when the keyboard opens, and whatever scrolls past the top of the screen
+   shows behind the status bar. This strip sits just above the visible area, so the status bar keeps the
+   header colour instead. It is off-page until the page is scrolled. */
+.mobile-shell::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: calc(var(--visual-top, 0px) - 120px);
+  height: 120px;
+  background: var(--ui-sheet);
+  z-index: 35;
+  pointer-events: none;
+}
+
 .mobile-header {
   display: flex;
   align-items: center;
