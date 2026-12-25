@@ -1,7 +1,50 @@
 import { expect, test as base, type Page } from "@playwright/test";
 
-/** Fails any test whose page throws an uncaught error. */
-export const test = base.extend<{ readonly pageErrors: ReadonlyArray<string> }>({
+/** What the server answers when a link or a review is made. */
+interface Made {
+  readonly id: string;
+  readonly url: string;
+  readonly token: string;
+}
+
+/** Makes a link or a review straight from the server. */
+export type Make = (kind: "links" | "reviews", data: object) => Promise<Made>;
+
+interface Fixtures {
+  readonly pageErrors: ReadonlyArray<string>;
+  readonly make: Make;
+}
+
+/**
+ * Fails any test whose page throws an uncaught error, and deletes every link and review a test
+ * made, whether it passed or not: the suite can run against the live site, where links stay.
+ */
+export const test = base.extend<Fixtures>({
+  make: [
+    async ({ context, playwright, baseURL }, use) => {
+      const made: Array<Promise<{ readonly kind: string; readonly made: Made }>> = [];
+      context.on("response", (response) => {
+        const kind = /\/api\/(links|reviews)$/.exec(new URL(response.url()).pathname)?.[1];
+        if (kind === undefined || response.request().method() !== "POST" || response.status() !== 201) return;
+        made.push(response.json().then((body: Made) => ({ kind, made: body })));
+      });
+      const server = await playwright.request.newContext(baseURL === undefined ? {} : { baseURL });
+      await use(async (kind, data) => {
+        const response = await server.post(`/api/${kind}`, { data });
+        expect(response.status()).toBe(201);
+        const body = (await response.json()) as Made;
+        made.push(Promise.resolve({ kind, made: body }));
+        return body;
+      });
+      for (const { kind, made: { id, token } } of await Promise.all(made)) {
+        const gone = await server.delete(`/api/${kind}/${id}`, { headers: { authorization: `Bearer ${token}` } });
+        // 404: the test deleted it itself.
+        expect([200, 404], `delete /api/${kind}/${id}`).toContain(gone.status());
+      }
+      await server.dispose();
+    },
+    { auto: true },
+  ],
   pageErrors: [
     async ({ page }, use) => {
       const errors: Array<string> = [];

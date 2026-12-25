@@ -1,5 +1,5 @@
 import type { APIRequestContext, Locator, Page } from "@playwright/test";
-import { expect, isMobileLayout, openApp, readSource, selectExample, test } from "./helpers.ts";
+import { expect, isMobileLayout, openApp, readSource, selectExample, test, type Make } from "./helpers.ts";
 
 const TODAY = `flowchart LR
   %% @arc title: Checkout with a payment queue
@@ -159,10 +159,11 @@ test("a shared link opens as a page, can be updated, and can be taken back", asy
   expect((await page.request.get(`${url}.svg`)).status()).toBe(404);
 });
 
-const askForReview = async (request: APIRequestContext, before: string, after: string) => {
-  const made = await request.post("/api/reviews", { data: { file: "checkout.mmd", from: "Claude", before, after, theme: "chalk" } });
-  expect(made.status()).toBe(201);
-  const { id, url, token } = (await made.json()) as { id: string; url: string; token: string };
+const makeLink = async (make: Make): Promise<string> =>
+  (await make("links", { title: "T", description: "", source: TODAY, theme: "arc", mode: "dark" })).url;
+
+const askForReview = async (make: Make, request: APIRequestContext, before: string, after: string) => {
+  const { id, url, token } = await make("reviews", { file: "checkout.mmd", from: "Claude", before, after, theme: "chalk" });
   return {
     url,
     answer: async () =>
@@ -171,8 +172,8 @@ const askForReview = async (request: APIRequestContext, before: string, after: s
   };
 };
 
-test("a reviewer keeps some changes, comments, and the agent gets exactly that", async ({ page, request }) => {
-  const review = await askForReview(request, TODAY, PROPOSED);
+test("a reviewer keeps some changes, comments, and the agent gets exactly that", async ({ page, request, make }) => {
+  const review = await askForReview(make, request, TODAY, PROPOSED);
   await page.goto(review.url);
   await expect(page.getByText("Claude suggests 3 changes to checkout.mmd")).toBeVisible();
   await noSidewaysScroll(page);
@@ -218,8 +219,8 @@ test("a reviewer keeps some changes, comments, and the agent gets exactly that",
   await expect(node("Queue")).toBeVisible();
 });
 
-test("a new diagram, and one with no curated drawing, can be reviewed too", async ({ page, request }) => {
-  const fresh = await askForReview(request, "", TODAY);
+test("a new diagram, and one with no curated drawing, can be reviewed too", async ({ page, request, make }) => {
+  const fresh = await askForReview(make, request, "", TODAY);
   await page.goto(fresh.url);
   await expect(page.getByText("Claude drew this for checkout.mmd")).toBeVisible();
   await expect(page.locator('.stage-svg [data-node-id="API"]')).toBeVisible();
@@ -227,7 +228,7 @@ test("a new diagram, and one with no curated drawing, can be reviewed too", asyn
   await expect(page.getByText("Sent to Claude")).toBeVisible();
   expect((await fresh.answer())?.source).toBe(TODAY);
 
-  const pie = await askForReview(request, 'pie title Pets\n  "Dogs" : 3\n  "Cats" : 1\n', 'pie title Pets\n  "Dogs" : 3\n  "Cats" : 5\n');
+  const pie = await askForReview(make, request, 'pie title Pets\n  "Dogs" : 3\n  "Cats" : 1\n', 'pie title Pets\n  "Dogs" : 3\n  "Cats" : 5\n');
   await page.goto(pie.url);
   await expect(page.getByText("This type of diagram can only be compared as Mermaid.")).toBeVisible();
   await expect(page.locator(".stage-svg")).toBeVisible();
@@ -237,12 +238,12 @@ test("a new diagram, and one with no curated drawing, can be reviewed too", asyn
   expect((await pie.answer())?.source).toContain('"Cats" : 1');
 });
 
-test("only the app's own scripts run on a shared page and a review", async ({ page, request }) => {
+test("only the app's own scripts run on a shared page and a review", async ({ page, request, make }) => {
   const blocked: Array<string> = [];
   page.on("console", (m) => m.text().includes("Content Security Policy") && blocked.push(m.text()));
-  const review = await askForReview(request, TODAY, PROPOSED);
-  const made = await request.post("/api/links", { data: { title: "T", description: "", source: TODAY, theme: "arc", mode: "dark" } });
-  for (const url of [review.url, ((await made.json()) as { url: string }).url]) {
+  const review = await askForReview(make, request, TODAY, PROPOSED);
+  const link = await makeLink(make);
+  for (const url of [review.url, link]) {
     await page.goto(url);
     await expect(page.locator(".stage-svg")).toBeVisible();
     expect(blocked).toEqual([]);
@@ -253,13 +254,13 @@ test("only the app's own scripts run on a shared page and a review", async ({ pa
   }
 });
 
-test("a shared page starts over when its own script is not there yet", async ({ page, request }) => {
-  const made = await request.post("/api/links", { data: { title: "T", description: "", source: TODAY, theme: "arc", mode: "dark" } });
+test("a shared page starts over when its own script is not there yet", async ({ page, make }) => {
+  const link = await makeLink(make);
   let asked = 0;
   await page.route(/\/assets\/index-[^/]*\.js$/, (route) =>
     (asked += 1) <= 2 ? route.fulfill({ status: 200, contentType: "text/html", body: "<!DOCTYPE html>" }) : route.continue(),
   );
-  await page.goto(((await made.json()) as { url: string }).url);
+  await page.goto(link);
   await expect(page.locator(".stage-svg")).toBeVisible({ timeout: 15_000 });
   expect(asked).toBeGreaterThan(2);
 });
@@ -306,22 +307,19 @@ const failDrawingFiles = async (page: Page, forLoads: number) => {
 };
 
 for (const kind of ["review", "shared diagram"] as const) {
-  const make = async (request: APIRequestContext): Promise<string> => {
-    if (kind === "review") return (await askForReview(request, TODAY, PROPOSED)).url;
-    const made = await request.post("/api/links", { data: { title: "T", description: "", source: TODAY, theme: "arc", mode: "dark" } });
-    return ((await made.json()) as { url: string }).url;
-  };
+  const open = async (make: Make, request: APIRequestContext): Promise<string> =>
+    kind === "review" ? (await askForReview(make, request, TODAY, PROPOSED)).url : makeLink(make);
 
-  test(`a ${kind} starts over when the files that draw it are not there yet`, async ({ page, request }) => {
+  test(`a ${kind} starts over when the files that draw it are not there yet`, async ({ page, request, make }) => {
     const files = await failDrawingFiles(page, 2);
-    await page.goto(await make(request));
+    await page.goto(await open(make, request));
     await expect(page.locator(".stage-svg")).toBeVisible({ timeout: 25_000 });
     expect(files.loads).toBe(3);
   });
 
-  test(`a ${kind} whose files never come says so, and Reload works`, async ({ page, request }) => {
+  test(`a ${kind} whose files never come says so, and Reload works`, async ({ page, request, make }) => {
     const files = await failDrawingFiles(page, Infinity);
-    await page.goto(await make(request));
+    await page.goto(await open(make, request));
     await expect(page.getByRole("heading", { name: /^This (review|diagram) didn’t load$/ })).toBeVisible({ timeout: 25_000 });
     await expect(page.getByRole("alert")).toContainText("Part of the app didn't load");
     expect(files.loads).toBe(3);
