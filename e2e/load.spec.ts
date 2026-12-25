@@ -38,6 +38,31 @@ const countLoads = (page: Page): { count: number } => {
   return loads;
 };
 
+test("the page and its fonts need no other site", async ({ page, baseURL }) => {
+  const elsewhere: Array<string> = [];
+  await page.route(
+    (url) => url.protocol.startsWith("http") && url.origin !== new URL(baseURL!).origin,
+    (route) => {
+      elsewhere.push(route.request().url());
+      return route.abort();
+    },
+  );
+  await page.goto("/");
+  await expect(diagram(page)).toBeVisible({ timeout: 15_000 });
+  const loaded = () =>
+    page.evaluate(() => [...document.fonts].filter((font) => font.status === "loaded").map((font) => font.family.replaceAll('"', "")));
+  await expect.poll(loaded).toEqual(expect.arrayContaining(["Inter", "Geist", "Geist Mono"]));
+  expect(elsewhere).toEqual([]);
+});
+
+test("the diagram is drawn even when the fonts never come", async ({ page }) => {
+  // Never answered, as when a connection stalls
+  await page.route(/\.woff2$/, () => {});
+  await page.goto("/");
+  await expect(diagram(page)).toBeVisible({ timeout: 5_000 });
+  await expect(notice(page)).toHaveCount(0);
+});
+
 test("a file that does not load the first time is fetched again", async ({ page }) => {
   const later = await laterFiles(page);
   const loads = countLoads(page);

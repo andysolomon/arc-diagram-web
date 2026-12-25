@@ -1,3 +1,4 @@
+import "./app/fonts/fonts.css";
 import "./app/styles.css";
 import "./app/views.css";
 import { Effect, Layer } from "effect";

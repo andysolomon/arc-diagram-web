@@ -1,0 +1,5 @@
+# Cloudflare's rules for the files in the build.
+# Fonts are kept for a day, then shown from the kept copy while a fresh one is fetched. Not kept for good:
+# just after an update the site can briefly answer with the page in place of a file.
+/assets/*.woff2
+  Cache-Control: public, max-age=86400, stale-while-revalidate=31536000
