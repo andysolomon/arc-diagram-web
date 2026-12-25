@@ -2,6 +2,7 @@
 import { Effect, Schema } from "effect";
 import { Command, Mount, UiSchema } from "effect/ui";
 import { Html, HtmlCommand, HtmlSubscription } from "effect/ui/html";
+import { isLoadFailure } from "../engine/load-failure.ts";
 import { renderLiveDiagram, type RenderedDiagram } from "../engine/pipeline.ts";
 import type { ColorMode } from "../engine/themes.ts";
 import { ReviewBodySchema, type ReviewBody } from "../server/contract.ts";
@@ -14,6 +15,7 @@ import { keptPart, showParts } from "../story/show.ts";
 import { SyncBrowserChrome } from "./browser-chrome.ts";
 import { markBadge, plural, segmented } from "./kit.ts";
 import { request } from "./remote.ts";
+import { LOAD_FAILED } from "./recovery.ts";
 import { DiagramStage, ElementKeySchema, PLAIN_STAGE } from "./stage.ts";
 import { themeCssVars } from "./ui-theme.ts";
 import { PartSchema } from "./views.ts";
@@ -101,7 +103,7 @@ const OpenReview = Command.make(
           things: [...things, ...thingsIn(before).filter((t) => !things.some((x) => x.key === t.key))],
         },
       });
-    }).pipe(Effect.catch((e) => Effect.succeed(Message.Failed({ why: `The proposed diagram can’t be drawn. ${e.message}` })))),
+    }).pipe(Effect.catch((e) => Effect.succeed(Message.Failed({ why: isLoadFailure(e) ? LOAD_FAILED : `The proposed diagram can’t be drawn. ${e.message}` })))),
 );
 
 /** Draws the mix that was chosen, for versions that can't share one drawing. */

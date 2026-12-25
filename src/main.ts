@@ -3,6 +3,7 @@ import "./app/views.css";
 import { Effect, Layer } from "effect";
 import { BrowserHost } from "effect/ui/html";
 import { trackVisualViewport } from "./app/browser-chrome.ts";
+import { loadPage } from "./app/recovery.ts";
 
 const container = document.getElementById("app");
 if (container === null) {
@@ -14,13 +15,13 @@ const [, page, id = ""] = /^\/(d|r)\/([\w-]+)\/?$/.exec(window.location.pathname
 if (page !== undefined) document.documentElement.classList.add("is-page");
 
 if (page === "d") {
-  const { LinkPage } = await import("./app/link-page.ts");
-  Effect.runFork(Layer.launch(BrowserHost.mount(LinkPage, { id }, container)));
+  const page = await loadPage(() => import("./app/link-page.ts"));
+  if (page !== undefined) Effect.runFork(Layer.launch(BrowserHost.mount(page.LinkPage, { id }, container)));
 } else if (page === "r") {
-  const { ReviewPage } = await import("./app/review-page.ts");
-  Effect.runFork(Layer.launch(BrowserHost.mount(ReviewPage, { id }, container)));
+  const page = await loadPage(() => import("./app/review-page.ts"));
+  if (page !== undefined) Effect.runFork(Layer.launch(BrowserHost.mount(page.ReviewPage, { id }, container)));
 } else {
   trackVisualViewport();
-  const { ArcDiagramApp } = await import("./app/App.ts");
-  Effect.runFork(Layer.launch(BrowserHost.mount(ArcDiagramApp, {}, container)));
+  const page = await loadPage(() => import("./app/App.ts"));
+  if (page !== undefined) Effect.runFork(Layer.launch(BrowserHost.mount(page.ArcDiagramApp, {}, container)));
 }

@@ -92,6 +92,7 @@ import {
 import type { ErLayout } from "../engine/diagrams/er/layout.ts";
 import type { FlowchartLayout } from "../engine/diagrams/flowchart/layout.ts";
 import { SIDES } from "../engine/group-resize.ts";
+import { isLoadFailure } from "../engine/load-failure.ts";
 import {
   clearSpot,
   pinErLayout,
@@ -145,6 +146,7 @@ import {
   loadInitialPersistedState,
   saveStateToLocalStorage,
 } from "./persistence.ts";
+import { LOAD_FAILED, LOAD_SLOW, reloadWithFreshFiles, startOver } from "./recovery.ts";
 
 /* ============================================================================
  * LIVE RENDER CACHE (holds non-Schema rich AST/layout values keyed by renderRev)
@@ -1178,6 +1180,8 @@ const ModelSchema = Schema.Struct({
   fallbackReason: Schema.optional(Schema.String),
   needsFit: Schema.Boolean,
   parseError: Schema.optional(Schema.String),
+  /** Shown over the canvas when part of the app is late to load, or did not. */
+  loadNotice: Schema.Literals(["none", "slow", "failed", "reloading"]),
   toast: Schema.optional(Schema.String),
   labelDraft: Schema.String,
 });
@@ -1206,7 +1210,12 @@ const Message = UiSchema.TaggedEnum({
     warnings: Schema.Array(Schema.String),
     fallbackReason: Schema.optional(Schema.String),
     error: Schema.optional(Schema.String),
+    /** The error is a script file that did not load, not a fault in the diagram. */
+    loadFailed: Schema.optional(Schema.Boolean),
   },
+  StartupIsSlow: {},
+  RecoveryFailed: {},
+  ReloadPage: {},
   ToggledSidebar: {},
   SetMobilePane: { pane: MobilePaneSchema },
   ChangedMediaMobile: { matches: Schema.Boolean },
@@ -1349,6 +1358,8 @@ const resolveEffectiveMode = (polarity: Model["polarity"], systemDark: boolean):
 const canvasKind = (rendered: RenderedDiagram | undefined): Model["renderedKind"] =>
   rendered === undefined || rendered.kind === "class" ? "fallback" : rendered.kind;
 
+const LOAD_FAILED_TEXT = "Part of the app didn't load";
+
 const RenderCommand = Command.make(
   "RenderDiagram",
   {
@@ -1392,10 +1403,24 @@ const RenderCommand = Command.make(
               latestRenderedDiagram?.kind === "fallback"
                 ? latestRenderedDiagram.fallbackReason
                 : undefined,
-            error: err.message,
+            error: isLoadFailure(err) ? LOAD_FAILED_TEXT : err.message,
+            loadFailed: isLoadFailure(err),
           }),
       }),
     ),
+);
+
+/** How long the first diagram may take before the page says something about it. */
+const SlowStartCommand = Command.make("NoticeSlowStart", {}, () =>
+  Effect.sleep("8 seconds").pipe(Effect.as(Message.StartupIsSlow())),
+);
+
+const RecoverCommand = Command.make("RecoverFromFailedLoad", {}, () =>
+  Effect.promise(startOver).pipe(Effect.as(Message.RecoveryFailed())),
+);
+
+const ReloadCommand = Command.make("ReloadPage", {}, () =>
+  Effect.promise(reloadWithFreshFiles).pipe(Effect.as(Message.ClearToast())),
 );
 
 const ExportCommand = Command.make(
@@ -2032,6 +2057,7 @@ export const ArcDiagramApp = Html.component({
       fallbackReason: undefined,
       needsFit: true,
       parseError: undefined,
+      loadNotice: "none",
       toast: persisted?.fromUrl === true ? "Loaded shared diagram" : undefined,
       labelDraft: "",
     };
@@ -2043,6 +2069,7 @@ export const ArcDiagramApp = Html.component({
         dots: initialDots,
         showLegend: initialShowLegend,
       }),
+      SlowStartCommand.make(),
     );
   },
 
@@ -2214,7 +2241,10 @@ export const ArcDiagramApp = Html.component({
               panY: $.model.panY + $.model.zoom * (resizedTo.y - $.model.renderedHeight / 2 - (resizedBox.y - payload.height / 2)),
             }
           : {};
-      return $.evolve({
+      // With nothing drawn and nothing changed yet, the page can start over by itself.
+      const canStartOver =
+        payload.loadFailed === true && latestRenderedDiagram === undefined && $.model.historyPast.length === 0;
+      const next = $.evolve({
         ...keptStill,
         ...groupKeptStill,
         ...(resized !== undefined ? { activeDrag: { _tag: "None" as const } } : {}),
@@ -2229,9 +2259,25 @@ export const ArcDiagramApp = Html.component({
         renderedWarnings: payload.warnings,
         fallbackReason: payload.fallbackReason,
         zoom: nextZoom,
-        needsFit: false,
+        // A diagram that was not drawn has still to be fitted to the view once it is.
+        needsFit: payload.ok ? false : $.model.needsFit,
         parseError: payload.ok ? undefined : payload.error,
+        loadNotice: payload.loadFailed === true ? (canStartOver ? $.model.loadNotice : "failed") : "none",
       });
+      return canStartOver ? next.run(RecoverCommand.make()) : next;
+    },
+
+    StartupIsSlow: ($) =>
+      latestRenderedDiagram === undefined && $.model.parseError === undefined && $.model.loadNotice === "none"
+        ? $.evolve({ loadNotice: "slow" })
+        : $.model,
+
+    RecoveryFailed: ($) => (latestRenderedDiagram === undefined ? $.evolve({ loadNotice: "failed" }) : $.model),
+
+    ReloadPage: ($) => {
+      // What was changed is saved as it is made. A shared link would bring the original back instead.
+      if ($.model.historyPast.length > 0) clearUrlHashIfPresent();
+      return $.evolve({ loadNotice: "reloading" }).run(ReloadCommand.make());
     },
 
     ToggledSidebar: ($) => {
@@ -3746,7 +3792,9 @@ export const ArcDiagramApp = Html.component({
     const renderDiagramContent = () => {
       const rendered = latestRenderedDiagram;
       if (rendered === undefined) {
-        return h.div.class("floating-pill").children("Rendering diagram...");
+        if (model.loadNotice === "failed") return undefined;
+        const failed = model.parseError !== undefined && model.parseError !== LOAD_FAILED_TEXT;
+        return h.div.class("floating-pill").children(failed ? "Check the Mermaid source" : "Rendering diagram...");
       }
       if (rendered.kind === "sequence") {
         return renderInteractiveSequenceCanvas(
@@ -3920,6 +3968,25 @@ export const ArcDiagramApp = Html.component({
             .on("click", Message.RelayoutDiagram())
             .children(Icons.AutoLayoutIcon(h), withLabel ? "Re-layout" : undefined)
         : undefined;
+
+    const renderLoadNotice = () =>
+      model.loadNotice === "none"
+        ? undefined
+        : h.div
+            .class("load-notice")
+            .attr("role", "alert")
+            .children(
+              h.span.children(
+                model.loadNotice === "slow"
+                  ? LOAD_SLOW
+                  : model.loadNotice === "reloading"
+                    ? "Reloading…"
+                    : LOAD_FAILED,
+              ),
+              model.loadNotice === "reloading"
+                ? undefined
+                : h.button.class("icon-btn is-accent").on("click", Message.ReloadPage()).children("Reload"),
+            );
 
     const renderSelectionInspector = () => {
       const sel = model.selection;
@@ -4977,6 +5044,7 @@ export const ArcDiagramApp = Html.component({
           ),
         ),
         renderPopovers(),
+        renderLoadNotice(),
         model.toast !== undefined
           ? h.div.class("toast-pill").children(Icons.CheckIcon(h), model.toast)
           : undefined,
@@ -5268,6 +5336,7 @@ export const ArcDiagramApp = Html.component({
 
       renderPopovers(),
 
+      renderLoadNotice(),
       model.toast !== undefined
         ? h.div.class("toast-pill").children(Icons.CheckIcon(h), model.toast)
         : undefined,

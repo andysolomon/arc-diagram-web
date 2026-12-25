@@ -1038,6 +1038,43 @@ body,
 /* ============================================================
    TOAST NOTIFICATION
    ============================================================ */
+.load-notice {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 55;
+  width: max-content;
+  max-width: min(420px, calc(100vw - 32px));
+  padding: 12px 12px 12px 16px;
+  border-radius: 12px;
+  background: var(--ui-sheet);
+  border: 1px solid var(--ui-border);
+  color: var(--ui-ink);
+  font-size: 13px;
+  line-height: 1.4;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  box-shadow: var(--ui-shadow-lg);
+}
+
+/* Shown when the app, which sets the theme's colours, has not loaded */
+.load-notice.is-bare {
+  --ui-sheet: #0e0e11;
+  --ui-border: rgba(255, 255, 255, 0.16);
+  --ui-ink: #ffffff;
+  --ui-accent: #ff2e93;
+  --ui-accent-ink: #ffffff;
+  --ui-shadow-lg: 0 18px 48px rgba(0, 0, 0, 0.4);
+  font-family: Inter, system-ui, sans-serif;
+}
+
+.load-notice .icon-btn {
+  flex: none;
+  padding: 0 14px;
+}
+
 .toast-pill {
   position: fixed;
   top: 62px;

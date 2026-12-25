@@ -2,6 +2,7 @@
 import { Effect, Schema } from "effect";
 import { Command, UiSchema } from "effect/ui";
 import { Html, HtmlSubscription } from "effect/ui/html";
+import { isLoadFailure } from "../engine/load-failure.ts";
 import { renderDiagramText, renderLiveDiagram } from "../engine/pipeline.ts";
 import { cannotCompare, compareDiagrams } from "../story/compare.ts";
 import { drawPlaced } from "../story/draw.ts";
@@ -10,6 +11,7 @@ import { showParts, type Showing } from "../story/show.ts";
 import { walkSteps } from "../story/steps.ts";
 import { CopyText, markBadge, plainText, plural, segmented, TEXT_CHARSETS, textDrawing } from "./kit.ts";
 import { DiagramStage, ElementKeySchema, noPicks, PLAIN_STAGE } from "./stage.ts";
+import { LOAD_FAILED } from "./recovery.ts";
 
 export const ViewSchema = Schema.Literals(["edit", "walk", "compare", "text"]);
 export type View = typeof ViewSchema.Type;
@@ -106,7 +108,7 @@ const Open = Command.make("OpenView", { mode: "switch", args: Props.fields }, ({
     if (parts.length === 0) return Opened.Nothing({ why: "Only the Mermaid text is different. The drawing is the same." });
     return Opened.Compare({ beforeSvg, afterSvg, parts });
   }).pipe(
-    Effect.catch((e) => Effect.succeed(Opened.Nothing({ why: `The Mermaid has a mistake in it: ${e.message}` }))),
+    Effect.catch((e) => Effect.succeed(Opened.Nothing({ why: isLoadFailure(e) ? LOAD_FAILED : `The Mermaid has a mistake in it: ${e.message}` }))),
     Effect.map((opened) => Message.Opened({ opened })),
   ),
 );

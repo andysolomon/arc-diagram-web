@@ -2,6 +2,7 @@
 import { Effect, Queue, Schema, Stream } from "effect";
 import { Command, Component, Mount, UiSchema } from "effect/ui";
 import { Html, HtmlSubscription } from "effect/ui/html";
+import { isLoadFailure } from "../engine/load-failure.ts";
 import { renderDiagramText, renderLiveDiagram } from "../engine/pipeline.ts";
 import type { ColorMode, ThemeName } from "../engine/themes.ts";
 import { LinkBodySchema } from "../server/contract.ts";
@@ -12,6 +13,7 @@ import { SyncBrowserChrome } from "./browser-chrome.ts";
 import { CopyText, textDrawing } from "./kit.ts";
 import { encodeStateToHash } from "./persistence.ts";
 import { readmeSnippet, request } from "./remote.ts";
+import { LOAD_FAILED, startOver } from "./recovery.ts";
 import { DiagramStage, noPicks, PLAIN_STAGE } from "./stage.ts";
 import { themeCssVars } from "./ui-theme.ts";
 import { StepSchema } from "./views.ts";
@@ -71,7 +73,13 @@ const DrawLink = Command.make(
           text: renderDiagramText(drawn, { charset: "unicode", color: false })?.replace(/\n+$/, "") ?? "",
         },
       });
-    }).pipe(Effect.catch((e) => Effect.succeed(Message.Failed({ why: `The diagram can’t be drawn. ${e.message}` })))),
+    }).pipe(
+      Effect.catch((e) =>
+        isLoadFailure(e)
+          ? Effect.promise(startOver).pipe(Effect.as(Message.Failed({ why: LOAD_FAILED })))
+          : Effect.succeed(Message.Failed({ why: `The diagram can’t be drawn. ${e.message}` })),
+      ),
+    ),
 );
 
 const isNarrow = (): boolean => window.innerWidth <= 860;

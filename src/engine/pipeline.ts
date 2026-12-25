@@ -25,6 +25,7 @@ import {
 import type { CuratedView } from "./diagrams/shared/svg.ts";
 import { normalizeStateModel } from "./diagrams/state/normalize.ts";
 import type { ArcDiagramError } from "./errors.ts";
+import { retryLoadFailure } from "./load-failure.ts";
 import { buildFallbackMxFile, embedDrawioContent } from "./export/drawio.ts";
 import type { Point } from "./diagrams/flowchart/layout.ts";
 import { readPositions, type PadAnnotation, type PinAnnotation } from "./positions.ts";
@@ -196,7 +197,7 @@ export const renderLiveDiagram = (
 ): Effect.Effect<RenderedDiagram, ArcDiagramError> =>
   Effect.gen(function* () {
     const theme = resolveThemeSync(options.theme, options.mode);
-    const prepared = yield* prepareMermaid(source);
+    const prepared = yield* prepareMermaid(source).pipe(retryLoadFailure);
     const showLegend = options.showLegend ?? prepared.annotations.legend;
     let fallbackReason: string | undefined;
 
@@ -351,7 +352,7 @@ export const renderLiveDiagram = (
       }
     }
 
-    const fallback = yield* renderMermaidFallback(source, theme, "arc-web-fallback");
+    const fallback = yield* renderMermaidFallback(source, theme, "arc-web-fallback").pipe(retryLoadFailure);
     const title = prepared.annotations.title ?? `Arc ${fallback.diagramType} diagram`;
     const eyebrow =
       prepared.annotations.eyebrow ?? `${theme.label.toUpperCase()} · ${fallback.diagramType.toUpperCase()}`;
@@ -554,7 +555,7 @@ export const buildExportArtifacts = (
       };
     }
 
-    const lightFallback = yield* renderMermaidFallback(source, lightTheme, "arc-export-auto");
+    const lightFallback = yield* renderMermaidFallback(source, lightTheme, "arc-export-auto").pipe(retryLoadFailure);
     const autoSvg = enrichSvgAccessibilityAndSource(lightFallback.svg, {
       title: rendered.title,
       description: `Adaptive light/dark ${rendered.diagramType} diagram`,
