@@ -58,4 +58,4 @@ To send reviews and links from `arc-diagram` to a local server, set `ARC_DIAGRAM
 Most of `src/engine` is copied from the `arc-diagram` skill, and `src/engine/engine-manifest.json` lists those files. Change them in arc-skills, then run
 `npm run engine:sync -- <path to arc-skills>`. A test fails when a copied file was edited here.
 
-Pinned positions and group sizes (`positions.ts`, `pinned-layout.ts`, `group-resize.ts`) are only here so far. The skill lays those diagrams out automatically.
+Pinned positions and group sizes are shared too, so the skill draws a diagram the way it was arranged here.

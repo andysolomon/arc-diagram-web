@@ -29,7 +29,7 @@ import { retryLoadFailure } from "./load-failure.ts";
 import { buildFallbackMxFile, embedDrawioContent } from "./export/drawio.ts";
 import type { Point } from "./diagrams/flowchart/layout.ts";
 import { readPositions, type PadAnnotation, type PinAnnotation } from "./positions.ts";
-import { pinErLayout, pinFlowchartLayout, type GroupSize, type PinnedLayout } from "./pinned-layout.ts";
+import { pinErLayout, pinFlowchartLayout, pinWarnings, type GroupSize } from "./pinned-layout.ts";
 import { renderDiagramHtml } from "./export/html.ts";
 import { enrichSvgAccessibilityAndSource, renderCuratedSvgString } from "./export/svg.ts";
 import {
@@ -65,19 +65,6 @@ export interface PinState<L> {
   /** The groups that can be resized, and how large each of them is and has to be. */
   readonly groups: Readonly<Record<string, GroupSize>>;
 }
-
-const pinWarnings = (pinned: PinnedLayout<unknown>): ReadonlyArray<string> => [
-  ...pinned.ignored.map(({ id, reason }) =>
-    reason === "unknown"
-      ? `ignored the pinned position of "${id}": nothing has that name`
-      : `ignored the pinned position of "${id}": it is always placed automatically`,
-  ),
-  ...pinned.ignoredPads.map(({ id, reason }) =>
-    reason === "unknown"
-      ? `ignored the size of "${id}": no group has that name`
-      : `ignored the size of "${id}": it is always sized automatically`,
-  ),
-];
 
 export interface RenderedSequenceResult {
   readonly kind: "sequence";
@@ -257,7 +244,8 @@ export const renderLiveDiagram = (
               return layoutFlowchart({ ...model, bands: undefined }, layoutOptions);
             }),
           );
-          const { pins, pads } = readPositions(prepared.source);
+          // Classes can't be moved on the canvas, and the skill leaves them to the layout too.
+          const { pins, pads } = readPositions(engine === "curated-class" ? "" : prepared.source);
           const pinned = pinFlowchartLayout(model, base, pins, { pads });
           const layout = pinned.layout;
           warnings.push(...pinWarnings(pinned));

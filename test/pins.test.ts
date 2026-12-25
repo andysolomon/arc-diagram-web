@@ -413,3 +413,32 @@ test("pins: a dropped node is nudged to the nearest clear spot", () => {
   assert.ok(!meet(spot, { x: 92, y: 92, width: 96, height: 56 }), "it ends up clear of the other node, with a gap");
   assert.ok(Math.hypot(spot.x - 150, spot.y - 110) <= 60, "and not far from where it was dropped");
 });
+
+test("pins: a class diagram ignores them, as the skill does, since its classes can't be moved here", async () => {
+  const source = (at: string): string => `classDiagram\n${at}  Shape <|-- Circle\n`;
+  const [pinned, plain] = await Promise.all([render(source("  %% @arc pos Circle 600 400\n")), render(source(""))]);
+  assert.equal(pinned.kind, "class");
+  assert.deepEqual([pinned.width, pinned.height, pinned.warnings], [plain.width, plain.height, []]);
+});
+
+test("pins: a label moves aside when a moved state's line is drawn through it", async () => {
+  const r = await renderFlow(`stateDiagram-v2
+  %% @arc pos Failed 480 260
+  [*] --> Idle
+  Idle --> Active : start
+  state Active {
+    Running --> Waiting : block
+  }
+  Active --> Failed : crash
+  Failed --> Idle : reset
+`);
+  for (const { edge, label } of r.layout.edges) {
+    for (const o of r.layout.edges.filter((e) => label !== undefined && e.edge.index !== edge.index)) {
+      o.points.slice(1).forEach((p, i) => {
+        const q = o.points[i]!;
+        const run = { x: Math.min(p.x, q.x) - 0.1, y: Math.min(p.y, q.y) - 0.1, width: Math.abs(p.x - q.x) + 0.2, height: Math.abs(p.y - q.y) + 0.2 };
+        assert.ok(!meet(label!, run), `"${label!.text}" has the line of edge ${o.edge.index} through it`);
+      });
+    }
+  }
+});
