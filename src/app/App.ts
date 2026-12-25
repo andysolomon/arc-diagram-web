@@ -448,6 +448,10 @@ const detectDragCandidate = (
   return undefined;
 };
 
+/**
+ * Where a point on screen is in the drawing's own units. Read from where the drawing is shown, not
+ * from getScreenCTM: Safari up to iOS 26 leaves the canvas zoom out of that, so drags fell short.
+ */
 const clientToSvg = (
   stageEl: HTMLElement,
   clientX: number,
@@ -455,10 +459,13 @@ const clientToSvg = (
 ): { readonly x: number; readonly y: number } | undefined => {
   const svg = stageEl.querySelector("svg.ia-svg");
   if (!(svg instanceof SVGSVGElement)) return undefined;
-  const ctm = svg.getScreenCTM();
-  if (ctm === null) return undefined;
-  const pt = new DOMPoint(clientX, clientY).matrixTransform(ctm.inverse());
-  return { x: pt.x, y: pt.y };
+  const shown = svg.getBoundingClientRect();
+  const units = svg.viewBox.baseVal;
+  if (shown.width === 0 || shown.height === 0 || units.width === 0 || units.height === 0) return undefined;
+  return {
+    x: units.x + ((clientX - shown.left) * units.width) / shown.width,
+    y: units.y + ((clientY - shown.top) * units.height) / shown.height,
+  };
 };
 
 const stageCenter = (el: HTMLElement): { readonly cx: number; readonly cy: number } => {

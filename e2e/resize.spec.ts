@@ -123,3 +123,21 @@ test("a finger can resize a group", async ({ page }) => {
   await expect.poll(() => readSource(page)).toMatch(PAD);
   expect(Math.abs((await box(group(page))).width - before.width - 28)).toBeLessThanOrEqual(3);
 });
+
+test("a group follows the pointer in a Safari that leaves the zoom out of getScreenCTM", async ({ page }) => {
+  await page.addInitScript(() => {
+    const real = SVGGraphicsElement.prototype.getScreenCTM;
+    SVGGraphicsElement.prototype.getScreenCTM = function () {
+      const { e, f } = real.call(this)!;
+      return new DOMMatrix([1, 0, 0, 1, e, f]);
+    };
+  });
+  await openApp(page);
+  await selectExample(page, EXAMPLE);
+  await selectGroup(page);
+  const before = await box(group(page));
+  await drag(page, await middle(handle(page, "se")), { x: 30, y: 24 });
+  await drop(page);
+  await expect.poll(() => readSource(page)).toMatch(PAD);
+  expect(Math.abs((await box(group(page))).width - before.width - 30)).toBeLessThanOrEqual(3);
+});
