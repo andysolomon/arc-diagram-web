@@ -1,16 +1,30 @@
 import { isLoadFailure } from "../engine/load-failure.ts";
 
-/** When this tab last reloaded itself to recover, so it does not do it over and over. */
+/** When this tab reloaded itself to recover, so it does not do it over and over. index.html keeps to the same record and limits. */
 const RELOADED_KEY = "arc-diagram-web:v1:reloaded-at";
-const RELOAD_AGAIN_AFTER_MS = 60_000;
+const MOST_RELOADS = 2;
+const RELOAD_AGAIN_AFTER_MS = 5 * 60_000;
+/** Just after an update a reload can still reach a server that has the old version. This gives it time to catch up. */
+const SECOND_RELOAD_WAIT_MS = 4000;
 
-/** Records that the page is about to reload itself. False when it only just did, or when that cannot be recorded. */
-const claimAutomaticReload = (now: number = Date.now()): boolean => {
+/** The times this tab reloaded itself lately. Undefined when that cannot be read. */
+const recentReloads = (now: number): ReadonlyArray<string> | undefined => {
   try {
-    const last = Number(window.sessionStorage.getItem(RELOADED_KEY) ?? 0);
-    if (now - last < RELOAD_AGAIN_AFTER_MS) return false;
-    window.sessionStorage.setItem(RELOADED_KEY, String(now));
-    return window.sessionStorage.getItem(RELOADED_KEY) === String(now);
+    const times = (window.sessionStorage.getItem(RELOADED_KEY) ?? "").split(",");
+    return times.filter((at) => now - Number(at) < RELOAD_AGAIN_AFTER_MS);
+  } catch {
+    return undefined;
+  }
+};
+
+/** Records that the page is about to reload itself. False when it has done so often enough, or when that cannot be recorded. */
+const claimAutomaticReload = (now: number = Date.now()): boolean => {
+  const recent = recentReloads(now);
+  if (recent === undefined || recent.length >= MOST_RELOADS) return false;
+  try {
+    const next = [...recent, now].join(",");
+    window.sessionStorage.setItem(RELOADED_KEY, next);
+    return window.sessionStorage.getItem(RELOADED_KEY) === next;
   } catch {
     return false;
   }
@@ -53,12 +67,15 @@ export const reloadWithFreshFiles = async (): Promise<void> => {
 const wait = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));
 
 /**
- * Reloads the page, once, when a script file did not load. Only for a page with nothing on it to
- * lose. That is the only way to fetch the file again in Safari, and in any browser when a new
+ * Reloads the page when a script file did not load, and once more if that did not help. Only for a
+ * page with nothing on it to lose. That is the only way to fetch the file again in Safari, and in any browser when a new
  * version of the app has replaced it. Waits a little for the site to answer first, and comes back
- * only if the page could not be reloaded or was just a moment ago.
+ * only if the page could not be reloaded or has been twice already.
  */
 export const startOver = async (): Promise<void> => {
+  const before = recentReloads(Date.now())?.length ?? MOST_RELOADS;
+  if (before >= MOST_RELOADS) return;
+  if (before > 0) await wait(SECOND_RELOAD_WAIT_MS);
   for (let tries = 0; tries < 3; tries += 1) {
     if (tries > 0) await wait(1500);
     if (!(await siteAnswers())) continue;

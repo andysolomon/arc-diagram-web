@@ -62,13 +62,16 @@
           void reload(files);
         });
 
-      const mayReload = () => {
+      // The same record and limits as in src/app/recovery.ts. How many times this makes, or 0 when it may not.
+      const claimReload = () => {
         try {
-          if (Date.now() - Number(sessionStorage.getItem(RELOADED_KEY) ?? 0) < 60000) return false;
-          sessionStorage.setItem(RELOADED_KEY, String(Date.now()));
-          return true;
+          const now = Date.now();
+          const recent = (sessionStorage.getItem(RELOADED_KEY) ?? "").split(",").filter((at) => now - Number(at) < 300000);
+          if (recent.length >= 2) return 0;
+          sessionStorage.setItem(RELOADED_KEY, [...recent, now].join(","));
+          return recent.length + 1;
         } catch {
-          return false;
+          return 0;
         }
       };
 
@@ -78,8 +81,16 @@
         const files = [...document.querySelectorAll('script[src], link[rel="modulepreload"], link[rel="stylesheet"]')]
           .map((file) => file.src || file.href)
           .filter((file) => file.startsWith(`${location.origin}/assets/`));
-        const act = () => (mayReload() ? void reload(files) : failed(files));
-        if (document.body) act();
+        const act = async () => {
+          const times = claimReload();
+          if (times === 0) return failed(files);
+          if (times > 1) {
+            say("Still loading…");
+            await wait(4000);
+          }
+          await reload(files);
+        };
+        if (document.body) void act();
         else addEventListener("DOMContentLoaded", act, { once: true });
       };
       const isStylesheet = (target) => target instanceof HTMLLinkElement && target.rel === "stylesheet";

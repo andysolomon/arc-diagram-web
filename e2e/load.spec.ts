@@ -72,12 +72,12 @@ test("when the files never load it says so, does not reload over and over, and R
   await page.route(later, (route) => route.fulfill(NOT_A_SCRIPT));
   await page.goto("/");
   await expect(notice(page)).toContainText("Part of the app didn't load", { timeout: 20_000 });
-  expect(loads.count).toBe(2);
+  expect(loads.count).toBe(3);
   const box = (await notice(page).boundingBox())!;
   expect(box.x).toBeGreaterThanOrEqual(0);
   expect(box.x + box.width).toBeLessThanOrEqual(page.viewportSize()!.width);
   await page.waitForTimeout(2500);
-  expect(loads.count, "it waits for the user now").toBe(2);
+  expect(loads.count, "it waits for the user now").toBe(3);
 
   await page.unroute(later);
   await page.getByRole("button", { name: "Reload", exact: true }).click();
@@ -132,7 +132,7 @@ test("when the editor never loads the page says so, and Reload works", async ({ 
   await page.route(EDITOR_FILE, (route) => route.fulfill(NOT_A_SCRIPT));
   await page.goto("/");
   await expect(notice(page)).toContainText("Part of the app didn't load", { timeout: 20_000 });
-  expect(loads.count).toBe(2);
+  expect(loads.count).toBe(3);
   const box = (await notice(page).boundingBox())!;
   expect(box.x).toBeGreaterThanOrEqual(0);
   expect(box.x + box.width).toBeLessThanOrEqual(page.viewportSize()!.width);
@@ -168,5 +168,29 @@ test("when the page's own script never comes the page says so, and Reload works"
   await page.unroute(FIRST_FILES.script);
   await page.getByRole("button", { name: "Reload", exact: true }).click();
   await expect(diagram(page)).toBeVisible({ timeout: 15_000 });
+  await expect(notice(page)).toHaveCount(0);
+});
+
+test("a page that is still the old version after a reload is reloaded once more", async ({ page }) => {
+  const loads = countLoads(page);
+  // Two servers in a row have the page of the version before, whose files are gone.
+  await page.route("/", async (route) => {
+    if (!route.request().isNavigationRequest() || loads.count > 2) return route.continue();
+    const now = await route.fetch();
+    await route.fulfill({ response: now, body: (await now.text()).replaceAll(/assets\/index-[\w-]+\.js/g, "assets/index-OLD.js") });
+  });
+  await page.goto("/");
+  await expect(diagram(page)).toBeVisible({ timeout: 20_000 });
+  expect(loads.count).toBe(3);
+  await expect(notice(page)).toHaveCount(0);
+});
+
+test("the second automatic reload also helps when only later files are missing", async ({ page }) => {
+  const later = await laterFiles(page);
+  const loads = countLoads(page);
+  await page.route(later, (route) => (loads.count < 3 ? route.fulfill(NOT_A_SCRIPT) : route.continue()));
+  await page.goto("/");
+  await expect(diagram(page)).toBeVisible({ timeout: 25_000 });
+  expect(loads.count).toBe(3);
   await expect(notice(page)).toHaveCount(0);
 });
