@@ -53,6 +53,20 @@ export interface PinnedLayout<L> {
   readonly ignoredPads: ReadonlyArray<{ readonly id: string; readonly reason: "unknown" | "fixed" }>;
 }
 
+/** What to tell the user about the positions and sizes that were not applied. */
+export const pinWarnings = (pinned: PinnedLayout<unknown>): ReadonlyArray<string> => [
+  ...pinned.ignored.map(({ id, reason }) =>
+    reason === "unknown"
+      ? `ignored the pinned position of "${id}": nothing has that name`
+      : `ignored the pinned position of "${id}": it is always placed automatically`,
+  ),
+  ...pinned.ignoredPads.map(({ id, reason }) =>
+    reason === "unknown"
+      ? `ignored the size of "${id}": no group has that name`
+      : `ignored the size of "${id}": it is always sized automatically`,
+  ),
+];
+
 export interface PinOptions<L> {
   /**
    * Draw in the frame of a layout that is already on screen, without moving the picture or
@@ -129,7 +143,7 @@ export const clearSpot = <R extends Rect>(box: R, others: ReadonlyArray<Rect>, g
   const walls = others.map((o) => grown(o, gap));
   const clear = (r: Rect): boolean => !walls.some((w) => meet(w, r));
   if (!others.some((o) => meet(o, box))) return box;
-  for (let step = 1; step <= 120; step += 1) {
+  for (let step = 1; step <= 400; step += 1) {
     for (const [ux, uy] of DIRECTIONS) {
       const spot = { ...box, x: box.x + ux * step * 4, y: box.y + uy * step * 4 };
       if (clear(spot)) return spot;
@@ -251,8 +265,8 @@ const channelsBetween = (from: number, to: number, clear: number): ReadonlyArray
 /**
  * A place for a label beside its own line: next to one of the line's three longest runs, above
  * a run across or to the right of a run down before the other side, at its middle before either
- * end. The best place is clear of every node, title and other label and has no other line
- * through it. With no such place it takes the one that covers least.
+ * end, and failing those further along any of its runs. The best place is clear of every node, title and other label and has no other line
+ * through it. With no such place it takes the one that covers least, moved off what it covers.
  */
 const placeLabel = (
   route: ReadonlyArray<Point>,
@@ -261,12 +275,10 @@ const placeLabel = (
   labels: ReadonlyArray<Rect>,
   lines: ReadonlyArray<Segment>,
 ): Rect => {
-  const runs = [...segmentsOf(route)]
-    .sort((p, q) => Math.hypot(q.b.x - q.a.x, q.b.y - q.a.y) - Math.hypot(p.b.x - p.a.x, p.b.y - p.a.y))
-    .slice(0, 3);
+  const runs = [...segmentsOf(route)].sort((p, q) => Math.hypot(q.b.x - q.a.x, q.b.y - q.a.y) - Math.hypot(p.b.x - p.a.x, p.b.y - p.a.y));
   const candidates: Array<Rect> = [];
-  for (const { a, b } of runs) {
-    for (const t of [0.5, 0.3, 0.7]) {
+  for (const [some, along] of [[runs.slice(0, 3), [0.5, 0.3, 0.7]], [runs, [0.4, 0.6, 0.2, 0.8, 0.1, 0.9]]] as const) for (const { a, b } of some) {
+    for (const t of along) {
       const at = { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t };
       if (Math.abs(a.x - b.x) < 1e-6) {
         candidates.push({ ...size, x: at.x + LABEL_GAP, y: at.y - size.height / 2 });
@@ -294,7 +306,41 @@ const placeLabel = (
     }
   });
   const middle = route[Math.floor(route.length / 2)] ?? { x: 0, y: 0 };
-  return best ?? { ...size, x: middle.x - size.width / 2, y: middle.y - size.height / 2 };
+  return clearSpot(best ?? { ...size, x: middle.x - size.width / 2, y: middle.y - size.height / 2 }, [...solid, ...labels], 2);
+};
+
+interface Labelled {
+  readonly points: ReadonlyArray<Point>;
+  readonly label?: Rect | undefined;
+}
+
+/**
+ * Places the labels of the lines that were drawn again, and any that a box or one of those lines
+ * has been put on, each clear of the labels already there. A node being dragged (`floating`)
+ * covers labels until it is dropped. `ends` are the marks at the ends of a line that its label
+ * has to keep off.
+ */
+const withLabels = <L extends Labelled>(
+  lines: ReadonlyArray<L>,
+  redrawn: (line: L) => boolean,
+  solid: ReadonlyArray<Rect>,
+  floating?: Rect | undefined,
+  ends: (line: L) => ReadonlyArray<Rect> = () => [],
+): ReadonlyArray<L> => {
+  const drawnAgain = lines.filter(redrawn);
+  const goes = (l: L, label: Rect): boolean =>
+    redrawn(l) ||
+    solid.some((r) => r !== floating && meet(r, label)) ||
+    drawnAgain.some((o) => segmentsOf(o.points).some((s) => segmentMeets(s, label)));
+  const going = new Set(lines.filter((l) => l.label !== undefined && goes(l, l.label)));
+  const placed: Array<Rect> = lines.flatMap((l) => (l.label !== undefined && !going.has(l) ? [l.label] : []));
+  return lines.map((l) => {
+    if (l.label === undefined || !going.has(l)) return l;
+    const others = lines.flatMap((o) => (o === l ? [] : segmentsOf(o.points)));
+    const at = placeLabel(l.points, l.label, [...solid, ...ends(l)], placed, others);
+    placed.push(at);
+    return { ...l, label: { ...l.label, x: at.x, y: at.y } };
+  });
 };
 
 // ---------------------------------------------------------------- flowcharts and state diagrams
@@ -488,22 +534,6 @@ const moveEdge = <E extends { readonly points: ReadonlyArray<Point>; readonly la
     ? e
     : { ...e, points: e.points.map((p) => movedPoint(p, by)), ...(e.label !== undefined ? { label: moved(e.label, by) } : {}) };
 
-/** Places the labels of the lines that were drawn again, each clear of the labels already there. */
-const withLabels = (
-  edges: ReadonlyArray<PositionedFlowEdge>,
-  redrawn: ReadonlySet<number>,
-  solid: ReadonlyArray<Rect>,
-): ReadonlyArray<PositionedFlowEdge> => {
-  const placed: Array<Rect> = edges.flatMap((e) => (e.label !== undefined && !redrawn.has(e.edge.index) ? [e.label] : []));
-  return edges.map((e) => {
-    if (e.label === undefined || !redrawn.has(e.edge.index)) return e;
-    const others = edges.flatMap((o) => (o.edge.index === e.edge.index ? [] : segmentsOf(o.points)));
-    const at = placeLabel(e.points, e.label, solid, placed, others);
-    placed.push(at);
-    return { ...e, label: { ...e.label, x: at.x, y: at.y } };
-  });
-};
-
 const cents = (value: number): number => Math.round(value * 100) / 100;
 
 /** How far out each side of `box` is from the same side of `base`. */
@@ -648,7 +678,7 @@ export const pinFlowchartLayout = (
   });
 
   // ---- labels of the redrawn lines
-  const labelled = withLabels(routed, new Set(routes.keys()), [...nodes, ...[...clusters.values()].map((c) => c.titleBox)]);
+  const labelled = withLabels(routed, (e) => routes.has(e.edge.index), [...nodes, ...[...clusters.values()].map((c) => c.titleBox)], nodeById.get(options.floating ?? ""));
 
   // ---- groups the user has made larger than they need to be, the outer ones first
   let drawing: Drawing = { nodes, clusters: base.clusters.map((c) => clusters.get(c.cluster.id)!), edges: labelled, dividers: base.dividers };
@@ -703,8 +733,11 @@ export const pinFlowchartLayout = (
       [...drawing.nodes, ...drawing.clusters],
       drawing.edges.flatMap((e) => (stale.has(e.edge.index) ? [] : segmentsOf(e.points))),
     );
-    const edges = drawing.edges.map((e) => ({ ...e, points: rerouted.get(e.edge.index) ?? e.points }));
-    drawing = { ...drawing, edges: withLabels(edges, stale, [...drawing.nodes, ...drawing.clusters.map((c) => c.titleBox)]) };
+    drawing = { ...drawing, edges: drawing.edges.map((e) => ({ ...e, points: rerouted.get(e.edge.index) ?? e.points })) };
+  }
+  if (pads.size > 0) {
+    const solid = [...drawing.nodes, ...drawing.clusters.map((c) => c.titleBox)];
+    drawing = { ...drawing, edges: withLabels(drawing.edges, (e) => stale.has(e.edge.index), solid, drawing.nodes.find((n) => n.node.id === options.floating)) };
   }
 
   // ---- the canvas
@@ -861,16 +894,10 @@ export const pinErLayout = (
 
   // ---- labels of the redrawn lines
   const redrawnIndexes = new Set(base.relationships.filter(redraw).map((r) => r.relationship.index));
-  const placedLabels: Array<Rect> = relationships.flatMap((r) => (r.label !== undefined && !redrawnIndexes.has(r.relationship.index) ? [r.label] : []));
-  const labelled = relationships.map((r): PositionedRelationship => {
-    if (r.label === undefined || !redrawnIndexes.has(r.relationship.index)) return r;
-    const others = relationships.flatMap((o) => (o.relationship.index === r.relationship.index ? [] : segmentsOf(o.points)));
-    // The crow's feet at both ends are part of the line: a label keeps off them.
-    const feet = [r.start, r.end].map((end) => ({ x: Math.min(end.at.x, end.at.x + end.toward * 18), y: end.at.y - 6, width: 18, height: 12 }));
-    const at = placeLabel(r.points, r.label, [...entities, ...feet], placedLabels, others);
-    placedLabels.push(at);
-    return { ...r, label: { ...r.label, x: at.x, y: at.y } };
-  });
+  // The crow's feet at both ends are part of the line: its label keeps off them.
+  const feet = (r: PositionedRelationship): ReadonlyArray<Rect> =>
+    [r.start, r.end].map((end) => ({ x: Math.min(end.at.x, end.at.x + end.toward * 18), y: end.at.y - 6, width: 18, height: 12 }));
+  const labelled = withLabels(relationships, (r) => redrawnIndexes.has(r.relationship.index), entities, entityById.get(options.floating ?? ""), feet);
 
   const frame: Frame<NonNullable<ErLayout["legend"]>> =
     options.hold !== undefined

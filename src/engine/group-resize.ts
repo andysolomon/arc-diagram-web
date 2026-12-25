@@ -179,6 +179,8 @@ export const growGroup = (d: Drawing, id: string, side: Side, wanted: number, ct
     const { from, to, index } = e.edge;
     if (from === id && to === id) return e.points.every((p) => u(p) >= cut - EPS) ? moveAll(e, by) : e;
     if (isOwn(e)) return e;
+    // A loop back to the same node keeps its shape, whatever it reaches.
+    if (from === to && shifts.has(from)) return moveAll(e, shifts.get(from)!);
     const first = e.points[0]!;
     const last = e.points[e.points.length - 1]!;
     const onSide = (end: string, p: Point): boolean => end === id && Math.abs(u(p) - cut) <= 1;

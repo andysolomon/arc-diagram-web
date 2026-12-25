@@ -1,7 +1,4 @@
-/**
- * Where the user has put things by hand, read from the source. This is the web app's own file:
- * `parser/annotations.ts` is shared with the arc-diagram skill, which doesn't draw pins yet.
- */
+/** Where the user has put things by hand in arc-diagram-web, read from the source. */
 
 /** Where the user put a node or entity by hand: its centre, in the frame of the automatic layout. */
 export interface PinAnnotation {
