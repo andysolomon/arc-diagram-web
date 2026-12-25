@@ -119,7 +119,7 @@ const findLink = (db: Database, id: string): Promise<LinkRow | null> =>
   db.prepare("SELECT token_hash, body, svg, text, png IS NOT NULL AS has_png, updated_at FROM links WHERE id = ?").bind(id).first<LinkRow>();
 
 /** The one script written into index.html itself, by its fingerprint. test/server.test.ts says what it should be. */
-const START_SCRIPT = "'sha256-axm554yKP2yl1AMJCbPw/i7VoyiwBB42qJap+tKGNDw='";
+const START_SCRIPT = "'sha256-miRR59+PHVNOFy6noXjwPqpEEO2Knn7AcDfzOepA3EU='";
 
 /** The app's page with a title, a description and a picture for wherever the link is pasted. */
 const pageFor = async (services: Services, url: URL, link: LinkRow | null): Promise<Response> => {

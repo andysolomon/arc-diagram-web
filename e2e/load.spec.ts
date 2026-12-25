@@ -160,8 +160,8 @@ test("when the page's own script never comes the page says so, and Reload works"
   const loads = countLoads(page);
   await page.route(FIRST_FILES.script, (route) => route.fulfill(NOT_A_SCRIPT));
   await page.goto("/");
-  await expect(notice(page)).toContainText("The app didn't load", { timeout: 20_000 });
-  expect(loads.count).toBe(1);
+  await expect(notice(page)).toContainText("The app didn't load", { timeout: 25_000 });
+  expect(loads.count).toBe(2);
   const box = (await notice(page).boundingBox())!;
   expect(box.x).toBeGreaterThanOrEqual(0);
   expect(box.x + box.width).toBeLessThanOrEqual(page.viewportSize()!.width);
@@ -188,6 +188,23 @@ test("a page that is still the old version after a reload is reloaded once more"
 test("the second automatic reload also helps when only later files are missing", async ({ page }) => {
   const later = await laterFiles(page);
   const loads = countLoads(page);
+  await page.route(later, (route) => (loads.count < 3 ? route.fulfill(NOT_A_SCRIPT) : route.continue()));
+  await page.goto("/");
+  await expect(diagram(page)).toBeVisible({ timeout: 25_000 });
+  expect(loads.count).toBe(3);
+  await expect(notice(page)).toHaveCount(0);
+});
+
+test("when the page's own files and later ones are missing together, both reloads are still used one at a time", async ({ page }) => {
+  const later = await laterFiles(page);
+  const loads = countLoads(page);
+  const asked = new Map<number, number>();
+  // The page waits for its stylesheet for longer than the app takes to give up on the later files.
+  await page.route(FIRST_FILES.stylesheet, (route) => {
+    const times = (asked.get(loads.count) ?? 0) + 1;
+    asked.set(loads.count, times);
+    return times <= (loads.count === 1 ? 20 : loads.count === 2 ? 2 : 0) ? route.fulfill(NOT_A_SCRIPT) : route.continue();
+  });
   await page.route(later, (route) => (loads.count < 3 ? route.fulfill(NOT_A_SCRIPT) : route.continue()));
   await page.goto("/");
   await expect(diagram(page)).toBeVisible({ timeout: 25_000 });

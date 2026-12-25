@@ -14,7 +14,8 @@
       const RELOADED_KEY = "arc-diagram-web:v1:reloaded-at";
       const wait = (ms) => new Promise((done) => setTimeout(done, ms));
       const get = (url) => fetch(url, { cache: "reload", signal: AbortSignal.timeout(6000) });
-      let recovering = false;
+      // Says who is recovering this page, so that this script and src/app/recovery.ts never both do.
+      const page = document.documentElement.dataset;
 
       const say = (text, action) => {
         document.getElementById("start-notice")?.remove();
@@ -38,21 +39,32 @@
       };
 
       // Just after an update, some of the site's servers have the new page but not its files yet.
-      // Reloads once they are there, or straight away when the page itself is an old one.
-      const reload = async (files) => {
+      // Reloads once they are there, or straight away when the page itself is an old one. When they do
+      // not come, a first reload is made anyway: it may well reach another server.
+      const reload = async (files, first = false) => {
+        let answered = false;
         for (let tries = 0; tries < 6; tries += 1) {
           if (tries > 0) await wait(1000);
           if (tries === 1) say("Still loading…");
           try {
-            const page = await (await get("/")).text();
-            if (files.some((file) => !page.includes(new URL(file).pathname))) break;
+            answered = false;
+            const latest = await (await get("/")).text();
+            answered = true;
+            if (files.some((file) => !latest.includes(new URL(file).pathname))) break;
             const answers = await Promise.all(files.map(get));
             if (answers.every((a) => a.ok && !(a.headers.get("content-type") ?? "").includes("html"))) break;
           } catch {
             // No connection, or no answer in time. Reloading now would only swap this page for the browser's error page.
           }
-          if (tries === 5) return failed(files);
+          if (tries === 5 && !(first && answered)) return failed(files);
         }
+        // Safari remembers the app's other files that did not load, unless they are fetched again before the reload.
+        const later = [...performance.getEntriesByType("resource").map((file) => file.name), ...[...document.querySelectorAll('link[rel="modulepreload"]')].map((file) => file.href)];
+        await Promise.allSettled(
+          [...new Set(later)]
+            .filter((file) => file.startsWith(`${location.origin}/assets/`) && file.endsWith(".js"))
+            .map(async (file) => (await get(file)).arrayBuffer()),
+        );
         location.reload();
       };
 
@@ -76,8 +88,8 @@
       };
 
       const missing = (url) => {
-        if (recovering || !url.startsWith(`${location.origin}/assets/`)) return;
-        recovering = true;
+        if (page.recovering || !url.startsWith(`${location.origin}/assets/`)) return;
+        page.recovering = "start";
         const files = [...document.querySelectorAll('script[src], link[rel="modulepreload"], link[rel="stylesheet"]')]
           .map((file) => file.src || file.href)
           .filter((file) => file.startsWith(`${location.origin}/assets/`));
@@ -88,7 +100,7 @@
             say("Still loading…");
             await wait(4000);
           }
-          await reload(files);
+          await reload(files, times === 1);
         };
         if (document.body) void act();
         else addEventListener("DOMContentLoaded", act, { once: true });

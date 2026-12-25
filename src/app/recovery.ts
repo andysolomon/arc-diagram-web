@@ -73,6 +73,10 @@ const wait = (ms: number): Promise<void> => new Promise((done) => setTimeout(don
  * only if the page could not be reloaded or has been twice already.
  */
 export const startOver = async (): Promise<void> => {
+  const page = document.documentElement.dataset;
+  // The script in index.html is already at it. It reloads the page, or shows its own notice.
+  if (page["recovering"] === "start") return new Promise(() => {});
+  page["recovering"] = "app";
   const before = recentReloads(Date.now())?.length ?? MOST_RELOADS;
   if (before >= MOST_RELOADS) return;
   if (before > 0) await wait(SECOND_RELOAD_WAIT_MS);
