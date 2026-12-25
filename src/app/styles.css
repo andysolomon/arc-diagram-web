@@ -804,6 +804,7 @@ body,
   position: fixed;
   inset: 0;
   z-index: 40;
+  /* browserChromeColor in App.ts applies the same dim to the browser's bars */
   background: rgba(0, 0, 0, 0.25);
 }
 
@@ -845,6 +846,7 @@ body,
   text-transform: uppercase;
   color: var(--ui-muted);
   padding: 2px 4px 8px;
+  flex-shrink: 0;
 }
 
 .example-search {
@@ -859,6 +861,7 @@ body,
   font-family: inherit;
   font-size: 12.5px;
   outline: none;
+  flex-shrink: 0;
 }
 
 .example-search:focus {
@@ -1075,8 +1078,10 @@ body,
 /* ============================================================
    MOBILE / IPHONE MODE (<= 768px) — STRICTLY SINGLE-VIEW ONLY
    ============================================================ */
+/* Nothing in the mobile layout is position: fixed at the screen edges. iOS 26 Safari tints its bars from
+   fixed elements there and does not refresh them on a theme change; without any, it follows the page background. */
 .mobile-shell {
-  position: fixed;
+  position: absolute;
   inset: 0;
   display: flex;
   flex-direction: column;
@@ -1329,14 +1334,25 @@ body,
 
 /* Mobile bottom-sheet popover & touch sizing */
 @media (max-width: 768px) {
+  .popover-backdrop,
+  .popover-card {
+    position: absolute;
+  }
+
   .popover-top-right,
   .popover-examples {
     top: auto;
     left: 10px;
     right: 10px;
-    bottom: calc(env(safe-area-inset-bottom, 0px) + 10px);
+    /* Sit above the on-screen keyboard, which covers the page without resizing it. */
+    bottom: calc(max(env(safe-area-inset-bottom, 0px), var(--keyboard-inset, 0px)) + 10px);
     width: auto;
-    max-height: 70dvh;
+    max-height: min(70dvh, calc(var(--visual-height, 100dvh) - 20px));
+  }
+
+  /* Below the zoom control, which sits right under the header. */
+  .toast-pill {
+    top: calc(env(safe-area-inset-top, 0px) + 118px);
   }
 
   .example-search {

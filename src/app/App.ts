@@ -77,7 +77,9 @@ import {
   type ColorMode,
   type ThemeName,
 } from "../engine/themes.ts";
+import { compositeOver, parseColor } from "../engine/contrast.ts";
 import { DEFAULT_EXAMPLE, DIAGRAM_EXAMPLES } from "../examples/catalog.ts";
+import { SyncBrowserChrome } from "./browser-chrome.ts";
 import {
   MountFallbackSvg,
   renderInteractiveSequenceCanvas,
@@ -1142,7 +1144,8 @@ const ExportCommand = Command.make(
         return Message.CompletedExport({ toast: "Shareable link copied (URL updated)" });
       }
       if (kind === "mmd") {
-        triggerTextDownload(source, "text/plain;charset=utf-8", `${baseName}.mmd`);
+        // text/plain makes iOS Safari save the file as .mmd.txt
+        triggerTextDownload(source, "text/vnd.mermaid;charset=utf-8", `${baseName}.mmd`);
         return Message.CompletedExport({ toast: `Downloaded ${baseName}.mmd` });
       }
       const rendered =
@@ -1275,6 +1278,14 @@ const themeCssVars = (themeName: ThemeName, mode: ColorMode): Record<string, str
       ? "0 20px 60px rgba(0,0,0,0.65)"
       : "0 12px 36px rgba(15,23,42,0.08)",
   };
+};
+
+/** The colour for the browser's own bars: the surface they touch, dimmed like the page while a sheet is open. */
+const browserChromeColor = (surface: string, sheetOpen: boolean): string => {
+  if (!sheetOpen) return surface;
+  // Same dim as .popover-backdrop in styles.css
+  const dimmed = compositeOver({ r: 0, g: 0, b: 0, a: 0.25 }, parseColor(surface));
+  return `rgb(${dimmed.r}, ${dimmed.g}, ${dimmed.b})`;
 };
 
 const getDraftForSelection = (source: string, selection: CanvasSelection): string => {
@@ -3510,7 +3521,11 @@ export const ArcDiagramApp = Html.component({
      * MOBILE LAYOUT (<= 768px): STRICTLY SINGLE-VIEW (DIAGRAM OR MERMAID)
      * ======================================================================== */
     if (model.isMobile) {
-      return h.div.class("arc-app").style(cssVars).children(
+      return h.div
+        .class("arc-app")
+        .style(cssVars)
+        .onMount(SyncBrowserChrome({ color: browserChromeColor(cssVars["--ui-sheet"]!, model.popover !== "none") }))
+        .children(
         h.div.class("mobile-shell").children(
           h.header.class("mobile-header").children(
             h.div
@@ -3703,7 +3718,11 @@ export const ArcDiagramApp = Html.component({
      * ======================================================================== */
     const desktopHasSidebar = model.sidebarOpen && !model.isTablet;
 
-    return h.div.class("arc-app").style(cssVars).children(
+    return h.div
+      .class("arc-app")
+      .style(cssVars)
+      .onMount(SyncBrowserChrome({ color: browserChromeColor(cssVars["--ui-canvas"]!, model.popover !== "none") }))
+      .children(
       // Full-bleed interactive canvas
       h.div
         .class(
