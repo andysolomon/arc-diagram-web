@@ -5,6 +5,8 @@ import type { FlowchartModel } from "../src/engine/diagrams/flowchart/model.ts";
 import { renderLiveDiagram, type LiveRenderOptions } from "../src/engine/pipeline.ts";
 import { openReview } from "../src/story/open.ts";
 import { DIAGRAM_EXAMPLES } from "../src/examples/catalog.ts";
+import type { PartChange } from "../src/story/compare.ts";
+import { keptPart, showParts } from "../src/story/show.ts";
 import { applyReview, decide, readChangeNotes, type ReviewPlan } from "../src/story/review.ts";
 
 const OPTIONS: LiveRenderOptions = { theme: "arc", mode: "light", dots: false };
@@ -253,6 +255,19 @@ test("review: any mix of kept and dropped changes gives exactly those changes", 
     const sorted = (m: Map<string, string>) => [...m].sort(([a], [b]) => a.localeCompare(b));
     assert.deepEqual(sorted(facts(got.model).nodes), sorted(want.nodes), context);
     assert.deepEqual(sorted(facts(got.model).edges), sorted(want.edges), context);
+
+    // And the drawing shows the diagram that gets saved
+    const shown = showParts(comparison.parts, "after", keptPart(plan.changes, kept));
+    const drawn = (map: ReadonlyMap<string, string>, kind: string, at: (p: PartChange) => string) => {
+      const ids = new Set(map.keys());
+      for (const p of comparison.parts.filter((x) => x.key.startsWith(kind))) {
+        if (shown.hidden.includes(p.key)) ids.delete(at(p));
+        else ids.add(at(p));
+      }
+      return [...ids].sort();
+    };
+    assert.deepEqual(drawn(old.nodes, "node:", (p) => p.ids[0]!), [...facts(got.model).nodes.keys()].sort(), context);
+    assert.deepEqual(drawn(old.edges, "edge:", (p) => `${p.ids[0]}>${p.ids[1]}`), [...facts(got.model).edges.keys()].sort(), context);
   }
   assert.ok(mixed > 100, `only ${mixed} mixed reviews were tried`);
 });

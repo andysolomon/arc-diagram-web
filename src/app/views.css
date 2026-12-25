@@ -1,0 +1,1279 @@
+/* ============================================================
+   SHARED BY THE CANVAS'S OTHER VIEWS, THE LINK PAGE AND THE REVIEW PAGE
+   ============================================================ */
+:root {
+  --serif: "Newsreader", ui-serif, Georgia, "Times New Roman", serif;
+  --sans: "Geist", "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  /* These draw box characters that join up, line to line */
+  --boxes: Menlo, "Cascadia Mono", Consolas, "DejaVu Sans Mono", "Noto Sans Mono", ui-monospace, monospace;
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 36px;
+  padding: 0 14px;
+  border-radius: 8px;
+  border: 1px solid var(--ui-border);
+  background: var(--ui-surface);
+  color: var(--ui-ink);
+  font: 500 13.5px/1 var(--sans);
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.btn:hover:not(:disabled) {
+  border-color: var(--ui-muted);
+}
+
+.btn.is-main {
+  background: var(--ui-ink);
+  border-color: var(--ui-ink);
+  color: var(--ui-canvas);
+  font-weight: 600;
+}
+
+.btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+:is(.btn, .seg button, .round-btn, .keep-drop button, .stage-fit, .stage, .text-scroll, .review-source):focus-visible {
+  outline: 2px solid var(--ui-accent2);
+  outline-offset: 2px;
+}
+
+.seg {
+  display: inline-flex;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--ui-sheet);
+  border: 1px solid var(--ui-border);
+}
+
+.seg button {
+  min-height: 30px;
+  padding: 0 13px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ui-muted);
+  font: 500 13px/1 var(--sans);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.seg button:hover {
+  color: var(--ui-ink);
+}
+
+.seg button[aria-pressed="true"] {
+  background: var(--ui-ink);
+  color: var(--ui-canvas);
+  font-weight: 600;
+}
+
+.mark {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--ui-ink);
+  color: var(--ui-canvas);
+  font: 600 14px/1 var(--sans);
+}
+
+.mark.is-changed {
+  background: transparent;
+  color: var(--ui-ink);
+  box-shadow: inset 0 0 0 1.5px var(--ui-ink);
+}
+
+.text-drawing {
+  margin: 0;
+  width: max-content;
+  font: 400 clamp(8px, calc(100cqw / var(--columns) / 0.605), 14px) / 1.2 var(--boxes);
+  font-variant-ligatures: none;
+  color: var(--ui-ink);
+  user-select: text;
+}
+
+/* ---------------------------------------------------------------- the drawing */
+.stage {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  touch-action: none;
+}
+
+.stage-svg {
+  position: absolute;
+  inset: 0;
+  display: block;
+  overflow: visible;
+  user-select: none;
+}
+
+/* The page is the paper here, so the drawing needs none of its own */
+.stage-svg > .arc-bg {
+  fill: none;
+}
+
+.stage-svg [data-pick] {
+  cursor: pointer;
+}
+
+.stage-svg [data-pick]:focus-visible {
+  outline: 2px solid var(--ui-accent2);
+  outline-offset: 4px;
+}
+
+.stage-svg :is(g, path, line, rect) {
+  transition: opacity 220ms ease;
+}
+
+.stage-svg .is-dim {
+  opacity: 0.2;
+}
+
+.stage-svg .is-hidden {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.stage-svg.has-marks .is-added :is([class^="arc-node-box"], [class^="arc-actor-box"], [class^="arc-card-line"], [class^="arc-entity-line"], .arc-note-bg, .arc-state-mark),
+.stage-svg.has-marks .is-added:is(path, line),
+.stage-svg.has-marks .is-added:not([data-entity-id], [data-node-id], [data-actor-id], [data-note]) > :is(path, line) {
+  stroke: var(--ui-accent);
+  stroke-width: 2;
+}
+
+.stage-svg.has-marks .is-changed :is([class^="arc-node-box"], [class^="arc-actor-box"], [class^="arc-card-line"], [class^="arc-entity-line"], .arc-note-bg),
+.stage-svg.has-marks .is-changed:is(path, line) {
+  stroke: var(--ui-ink);
+  stroke-width: 2;
+}
+
+.stage-svg.has-marks .is-removed {
+  opacity: 0.6;
+}
+
+.stage-svg.has-marks .is-removed :is([class^="arc-node-box"], [class^="arc-actor-box"], [class^="arc-card-line"], [class^="arc-entity-line"], .arc-note-bg),
+.stage-svg.has-marks .is-removed:is(path, line),
+.stage-svg.has-marks .is-removed > path {
+  stroke-dasharray: 5 4;
+}
+
+.stage-svg.has-marks .is-removed text {
+  text-decoration: line-through;
+}
+
+.stage-svg.has-marks :is([data-edge-label], [data-message-index], [data-member], [data-field], [data-relationship-label]).is-added text {
+  fill: var(--ui-accent);
+}
+
+.stage-svg .is-outlined :is([class^="arc-node-box"], [class^="arc-actor-box"], [class^="arc-card-line"], [class^="arc-entity-line"], .arc-note-bg, .arc-state-mark),
+.stage-svg .is-outlined:is(path, line),
+.stage-svg .is-outlined > path {
+  stroke: var(--ui-accent2) !important;
+  stroke-width: 2.6 !important;
+}
+
+.stage-svg marker.mark-added * {
+  stroke: var(--ui-accent);
+}
+
+.stage-svg marker.mark-added :not([class*="hollow"]) {
+  fill: var(--ui-accent);
+}
+
+.stage-dot {
+  fill: var(--ui-accent);
+  stroke: var(--ui-canvas);
+  stroke-width: 2;
+}
+
+.stage-over {
+  pointer-events: none;
+}
+
+.stage-badge circle {
+  fill: var(--ui-ink);
+  stroke: var(--ui-canvas);
+  stroke-width: 1.5;
+}
+
+.stage-badge text {
+  fill: var(--ui-canvas);
+  font: 600 13px/1 var(--sans);
+  text-anchor: middle;
+}
+
+.stage-badge.is-changed circle {
+  fill: var(--ui-canvas);
+  stroke: var(--ui-ink);
+}
+
+.stage-badge.is-changed text {
+  fill: var(--ui-ink);
+}
+
+.stage-badge.is-pin circle {
+  fill: var(--ui-accent2);
+}
+
+.stage-fit {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  min-height: 34px;
+  padding: 0 14px;
+  border-radius: 8px;
+  border: 1px solid var(--ui-border);
+  background: var(--ui-sheet);
+  color: var(--ui-ink);
+  font: 500 13px/1 var(--sans);
+  cursor: pointer;
+}
+
+.stage-fit[hidden] {
+  display: none;
+}
+
+/* ============================================================
+   WALK, COMPARE AND TEXT ON THE CANVAS
+   ============================================================ */
+.view-switch {
+  position: absolute;
+  z-index: 12;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+}
+
+.views {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  padding: 66px 16px 18px;
+}
+
+.views > .stage {
+  align-self: stretch;
+  flex: 1;
+}
+
+.views-empty {
+  margin: auto;
+  max-width: 40ch;
+  padding: 0 20px;
+  text-align: center;
+  color: var(--ui-muted);
+  font: 400 22px/1.4 var(--serif);
+  text-wrap: balance;
+}
+
+.views-bar {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  max-width: 100%;
+  padding: 8px;
+  border-radius: 14px;
+  background: var(--ui-sheet);
+  border: 1px solid var(--ui-border);
+  font: 400 13.5px/1.5 var(--sans);
+}
+
+.views-bar .seg {
+  background: var(--ui-canvas);
+}
+
+.views-count {
+  margin: 0;
+  color: var(--ui-muted);
+  white-space: nowrap;
+}
+
+.walk-card {
+  min-height: 104px;
+  display: grid;
+  grid-template-columns: 44px minmax(0, 460px) 44px;
+  gap: 18px;
+  padding: 14px 16px;
+}
+
+.walk-card p {
+  margin: 0;
+  color: var(--ui-muted);
+}
+
+.walk-card h2 {
+  margin: 2px 0;
+  font: 400 22px/1.25 var(--serif);
+  overflow-wrap: anywhere;
+}
+
+.walk-card .walk-count {
+  font-size: 13px;
+}
+
+.round-btn {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  border: 1px solid var(--ui-border);
+  background: transparent;
+  color: var(--ui-ink);
+  font: 400 18px/1 var(--sans);
+  cursor: pointer;
+}
+
+.round-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.change-list {
+  position: absolute;
+  z-index: 5;
+  left: 16px;
+  top: 66px;
+  max-height: calc(100% - 84px);
+  width: 280px;
+  overflow: auto;
+  border-radius: 12px;
+  background: var(--ui-sheet);
+  border: 1px solid var(--ui-border);
+  user-select: text;
+}
+
+.change-list ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.change-list li {
+  display: flex;
+  gap: 10px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--ui-border);
+  font: 400 13.5px/1.45 var(--sans);
+  overflow-wrap: anywhere;
+}
+
+.change-list li:is(:hover, .is-on) {
+  background: var(--ui-hover);
+}
+
+.change-list b {
+  font-weight: 600;
+}
+
+.change-list p {
+  margin: 2px 0 0;
+  color: var(--ui-muted);
+}
+
+@media (min-width: 769px) {
+  .views.has-list {
+    padding-left: 312px;
+  }
+}
+
+.text-scroll {
+  align-self: stretch;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: grid;
+  container-type: inline-size;
+  user-select: text;
+}
+
+.text-scroll .text-drawing {
+  margin: auto;
+}
+
+/* The top bar and the switch don't fit in one row here */
+@media (min-width: 769px) and (max-width: 1279px) {
+  .view-switch {
+    top: 60px;
+    left: auto;
+    right: 14px;
+    transform: none;
+  }
+
+  .views {
+    padding-top: 112px;
+  }
+
+  .change-list {
+    top: 112px;
+    max-height: calc(100% - 130px);
+  }
+
+  .has-list .views-bar {
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px 14px;
+  }
+}
+
+.mobile-views {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  background: var(--ui-sheet);
+  border-bottom: 1px solid var(--ui-border);
+  flex-shrink: 0;
+}
+
+.mobile-views .view-switch {
+  position: static;
+  transform: none;
+  flex: 1;
+  display: grid;
+  grid-template-columns: repeat(4, auto);
+  background: var(--ui-surface);
+}
+
+.mobile-views .view-switch button {
+  min-height: 34px;
+  padding: 0 6px;
+}
+
+/* A phone on its side is too short for two rows, so the views go between the tabs and the buttons */
+@media (max-width: 768px) and (max-height: 480px) {
+  .mobile-seg {
+    flex: 0 0 92px;
+  }
+
+  .mobile-seg-btn {
+    padding: 0;
+    font-size: 0;
+  }
+
+  .mobile-seg-btn svg {
+    display: block;
+  }
+
+  .mobile-views {
+    position: absolute;
+    z-index: 31;
+    top: env(safe-area-inset-top, 0px);
+    left: 104px;
+    right: 144px;
+    height: 58px;
+    padding: 0 8px;
+    background: none;
+    border: 0;
+  }
+
+  .toast-pill {
+    top: calc(env(safe-area-inset-top, 0px) + 118px);
+  }
+}
+
+@media (max-width: 768px) {
+  .views {
+    position: static;
+    flex: 1;
+    min-height: 0;
+    gap: 10px;
+    padding: 8px 12px calc(env(safe-area-inset-bottom, 0px) + 12px);
+  }
+
+  .walk-card {
+    width: 100%;
+    grid-template-columns: 44px minmax(0, 1fr) 44px;
+    gap: 12px;
+  }
+
+  .walk-card h2 {
+    font-size: 19px;
+  }
+
+  .views-bar:not(.walk-card) {
+    width: 100%;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px 14px;
+  }
+
+  .views-bar .seg {
+    flex: 1 1 100%;
+  }
+
+  .share-panel.popover-card {
+    width: auto;
+  }
+
+  .views-bar .seg button {
+    flex: 1;
+    min-height: 38px;
+    padding: 0 6px;
+  }
+
+  .change-list {
+    position: static;
+    width: 100%;
+    max-height: 26%;
+  }
+}
+
+/* A phone on its side: the list goes beside the drawing, and the controls fit in one row */
+@media (max-width: 768px) and (max-height: 480px) {
+  .views.has-list {
+    display: grid;
+    grid-template: minmax(0, 1fr) auto / 220px minmax(0, 1fr);
+  }
+
+  .has-list .change-list {
+    grid-area: 1 / 1;
+    align-self: stretch;
+    max-height: none;
+  }
+
+  .has-list .views-bar {
+    grid-column: 1 / -1;
+  }
+
+  .views-bar:not(.walk-card) {
+    flex-wrap: nowrap;
+  }
+
+  .views-bar .seg {
+    flex: 1 1 auto;
+  }
+}
+
+/* ---------------------------------------------------------------- share panel */
+.share-panel.popover-card {
+  width: 420px;
+  max-width: calc(100vw - 28px);
+  padding: 14px;
+  font: 400 13.5px/1.5 var(--sans);
+}
+
+.share-panel .seg {
+  display: flex;
+  background: var(--ui-canvas);
+}
+
+.share-panel .seg button {
+  flex: 1;
+}
+
+.share-body {
+  min-height: 150px;
+  padding-top: 12px;
+}
+
+.share-body p {
+  margin: 10px 2px;
+  color: var(--ui-muted);
+}
+
+.share-body .share-stale {
+  color: var(--ui-ink);
+}
+
+.share-failure {
+  color: var(--ui-ink) !important;
+  border-left: 3px solid var(--ui-accent);
+  padding-left: 10px;
+}
+
+.share-code,
+.share-text {
+  display: block;
+  max-height: 220px;
+  padding: 11px 12px;
+  overflow: auto;
+  border-radius: 8px;
+  border: 1px solid var(--ui-border);
+  background: var(--ui-canvas);
+}
+
+.share-code {
+  font: 400 12.5px/1.55 var(--mono);
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.share-text {
+  container-type: inline-size;
+}
+
+.share-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* ---------------------------------------------------------------- dropping a file */
+.drop-target {
+  position: fixed;
+  inset: 16px;
+  z-index: 70;
+  display: none;
+  place-items: center;
+  border: 2px dashed var(--ui-accent2);
+  border-radius: 16px;
+  background: color-mix(in srgb, var(--ui-canvas) 88%, transparent);
+  font: 400 30px/1.3 var(--serif);
+  pointer-events: none;
+}
+
+.drop-target.is-dropping {
+  display: grid;
+}
+
+/* ============================================================
+   PAGES THAT SCROLL
+   ============================================================ */
+.is-page,
+.is-page body,
+.is-page #app {
+  height: auto;
+  overflow: visible;
+  touch-action: auto;
+}
+
+.story-page,
+.review-page {
+  min-height: 100dvh;
+  background: var(--ui-canvas);
+  color: var(--ui-ink);
+  font: 400 15px/1.55 var(--sans);
+}
+
+:is(.story-page, .review-page) :is(h1, h2, h3, p, ol, figure, pre) {
+  margin: 0;
+  padding: 0;
+}
+
+/* A phone has no arrow keys */
+@media (pointer: coarse) {
+  .story-keys {
+    display: none;
+  }
+}
+
+.story-problem {
+  max-width: 620px;
+  margin: 0 auto;
+  padding: 26vh 24px;
+}
+
+.story-problem h1 {
+  font: 400 40px/1.1 var(--serif);
+}
+
+.story-problem p {
+  margin: 14px 0 22px;
+  color: var(--ui-muted);
+}
+
+/* ---------------------------------------------------------------- what a link opens */
+.story-top {
+  position: absolute;
+  z-index: 3;
+  top: 0;
+  right: 0;
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 16px 28px;
+}
+
+.story-read {
+  max-width: 1360px;
+  margin: 0 auto;
+  padding: 0 40px;
+  display: grid;
+  grid-template: "head pic" auto "steps pic" auto / minmax(0, 4fr) minmax(0, 7fr);
+  column-gap: 48px;
+}
+
+.story-head {
+  grid-area: head;
+  padding: 10vh 0 5vh;
+}
+
+.story-head h1 {
+  font: 400 clamp(36px, 4vw, 56px) / 1.06 var(--serif);
+  letter-spacing: -0.015em;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+}
+
+.story-head p {
+  max-width: 44ch;
+  margin-top: 18px;
+  color: var(--ui-muted);
+  font-size: 18px;
+}
+
+.story-read.is-whole {
+  grid-template: "head" auto "pic" auto / minmax(0, 1fr);
+}
+
+.is-whole .story-head {
+  padding: 4vh 0 0;
+}
+
+.story-steps {
+  grid-area: steps;
+  list-style: none;
+  padding: 0 0 40vh !important;
+}
+
+.story-steps li {
+  min-height: 42vh;
+  padding: 10px 0;
+  cursor: pointer;
+}
+
+.story-steps li > * {
+  opacity: 0.55;
+  transition: opacity 0.25s;
+}
+
+.story-steps li.is-on > * {
+  opacity: 1;
+}
+
+.story-steps h2 {
+  font: 400 30px/1.2 var(--serif);
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+}
+
+.story-steps p {
+  max-width: 40ch;
+  margin-top: 10px;
+  font-size: 17px;
+}
+
+.story-pic {
+  grid-area: pic;
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  touch-action: auto;
+}
+
+.is-whole .story-pic {
+  position: relative;
+  height: min(80vh, 760px);
+  touch-action: none;
+}
+
+.story-any {
+  margin-top: 40px;
+  padding: 80px 40px 100px;
+  border-top: 1px solid var(--ui-border);
+  background: var(--ui-surface);
+}
+
+.story-any > * {
+  max-width: 1180px;
+  margin-inline: auto !important;
+}
+
+.story-any h2 {
+  font: 400 38px/1.15 var(--serif);
+}
+
+.story-any > p {
+  margin-top: 10px;
+  color: var(--ui-muted);
+  font-size: 17px;
+}
+
+.story-places {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 24px;
+  margin-top: 34px;
+}
+
+.story-places figure {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--ui-border);
+  border-radius: 12px;
+  background: var(--ui-canvas);
+  color: var(--ui-ink);
+}
+
+.story-places .is-wide {
+  grid-column: 1 / -1;
+}
+
+.story-places figcaption {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: auto;
+  padding: 12px 18px;
+  border-top: 1px solid var(--ui-border);
+  background: var(--ui-surface);
+}
+
+.story-places b {
+  font-weight: 600;
+}
+
+.story-places img {
+  display: block;
+  width: 100%;
+  max-height: 420px;
+  object-fit: contain;
+}
+
+.place-chat,
+.place-readme,
+.place-text {
+  padding: 24px;
+}
+
+.place-text {
+  container-type: inline-size;
+  overflow: auto;
+}
+
+.place-url {
+  color: var(--ui-accent2);
+  overflow-wrap: anywhere;
+}
+
+.place-card {
+  margin-top: 12px;
+  overflow: hidden;
+  border: 1px solid var(--ui-border);
+  border-radius: 10px;
+}
+
+.place-card p {
+  padding: 12px 16px !important;
+  border-top: 1px solid var(--ui-border);
+}
+
+.place-card small {
+  display: block;
+  color: var(--ui-muted);
+  font-size: 13px;
+}
+
+.place-readme h3 {
+  margin-bottom: 16px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--ui-border);
+  font: 600 20px/1.3 var(--sans);
+}
+
+@media (max-width: 860px) {
+  .story-top {
+    position: static;
+    padding: 12px 16px;
+  }
+
+  .story-top .btn {
+    min-height: 44px;
+  }
+
+  .story-head {
+    padding: 16px 20px 24px;
+  }
+
+  .story-head p {
+    font-size: 17px;
+  }
+
+  .story-read {
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+    padding: 0;
+  }
+
+  .story-pic {
+    z-index: 2;
+    flex: none;
+    height: 44vh;
+    background: var(--ui-canvas);
+    border-bottom: 1px solid var(--ui-border);
+  }
+
+  .story-steps {
+    order: 1;
+    padding: 24px 20px 34vh !important;
+  }
+
+  .story-steps li {
+    min-height: 34vh;
+  }
+
+  .story-steps h2 {
+    font-size: 26px;
+  }
+
+  .story-any {
+    padding: 52px 16px 72px;
+  }
+
+  .story-any h2 {
+    font-size: 30px;
+  }
+
+  .story-places {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* ---------------------------------------------------------------- what an agent opens */
+.review-page {
+  display: grid;
+  grid-template: auto minmax(0, 1fr) / minmax(0, 1fr) 420px;
+  height: 100dvh;
+}
+
+.review-page > .story-problem {
+  grid-column: 1 / -1;
+}
+
+.review-page > header {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: baseline;
+  gap: 4px 16px;
+  padding: 14px 24px;
+  border-bottom: 1px solid var(--ui-border);
+}
+
+.review-page > header h1 {
+  font: 400 23px/1.25 var(--serif);
+  overflow-wrap: anywhere;
+}
+
+.review-page > header p,
+.review-tip {
+  color: var(--ui-muted);
+}
+
+.review-page > main:not(.story-problem) {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 12px;
+  min-width: 0;
+  min-height: 0;
+  padding: 18px 24px;
+}
+
+.review-page > main > .stage {
+  align-self: stretch;
+  flex: 1;
+}
+
+.review-page > aside {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: auto;
+  border-left: 1px solid var(--ui-border);
+  background: var(--ui-surface);
+}
+
+.review-changes {
+  list-style: none;
+}
+
+.review-changes li {
+  display: flex;
+  gap: 12px;
+  padding: 18px 22px;
+  border-bottom: 1px solid var(--ui-border);
+  overflow-wrap: anywhere;
+}
+
+.review-changes li > div {
+  min-width: 0;
+}
+
+.review-changes li:hover {
+  background: var(--ui-hover);
+}
+
+.review-page aside h2 {
+  font: 600 15px/1.4 var(--sans);
+}
+
+.review-changes p {
+  margin-top: 3px !important;
+  color: var(--ui-muted);
+}
+
+.review-changes .is-dropped h2 {
+  color: var(--ui-muted);
+  text-decoration: line-through;
+}
+
+.review-changes .is-dropped .mark {
+  opacity: 0.45;
+}
+
+.keep-drop {
+  display: inline-flex;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.keep-drop button {
+  min-height: 32px;
+  padding: 0 14px;
+  border-radius: 7px;
+  border: 1px solid var(--ui-border);
+  background: transparent;
+  color: var(--ui-muted);
+  font: 500 13px/1 var(--sans);
+  cursor: pointer;
+}
+
+.keep-drop button[aria-pressed="true"] {
+  background: var(--ui-ink);
+  border-color: var(--ui-ink);
+  color: var(--ui-canvas);
+  font-weight: 600;
+}
+
+.keep-drop button:disabled {
+  cursor: default;
+}
+
+.review-notes {
+  flex: 1;
+  padding: 18px 22px;
+}
+
+.review-notes ol {
+  margin: 8px 0 !important;
+  padding-left: 20px !important;
+  color: var(--ui-muted);
+}
+
+.review-notes li b {
+  color: var(--ui-ink);
+}
+
+.review-notes li button {
+  margin-left: 8px;
+  border: 0;
+  padding: 4px;
+  background: none;
+  color: var(--ui-accent2);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.review-page textarea {
+  width: 100%;
+  min-height: 76px;
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--ui-muted);
+  border-radius: 8px;
+  background: var(--ui-canvas);
+  color: var(--ui-ink);
+  /* Smaller, and iOS zooms the page in when the field is focused */
+  font: 400 16px/1.45 var(--sans);
+  resize: vertical;
+}
+
+.review-page > aside > footer {
+  position: sticky;
+  bottom: 0;
+  padding: 14px 22px;
+  border-top: 1px solid var(--ui-border);
+  background: var(--ui-surface);
+}
+
+.review-page > aside > footer .share-failure {
+  margin-bottom: 12px !important;
+}
+
+.review-buttons {
+  display: flex;
+  gap: 10px;
+}
+
+.review-buttons .btn {
+  min-height: 44px;
+}
+
+.review-buttons .is-main {
+  flex: 1;
+}
+
+.review-done p {
+  margin-top: 2px !important;
+  color: var(--ui-muted);
+}
+
+.review-done pre {
+  max-height: 34vh;
+  margin-top: 12px !important;
+  padding: 12px 14px !important;
+  overflow: auto;
+  border-radius: 8px;
+  background: var(--ui-canvas);
+  font: 400 12.5px/1.6 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.review-source {
+  align-self: stretch;
+  flex: 1;
+  min-height: 0;
+  max-width: 860px;
+  padding: 12px 0;
+  overflow: auto;
+  border: 1px solid var(--ui-border);
+  border-radius: 10px;
+  background: var(--ui-surface);
+  font: 400 13px/23px var(--mono);
+}
+
+.review-source div {
+  padding: 0 16px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.review-source .is-added {
+  background: var(--ui-active-bg);
+}
+
+.review-source .is-removed {
+  color: var(--ui-muted);
+  background: var(--ui-hover);
+  text-decoration: line-through;
+}
+
+.review-ask {
+  width: min(400px, calc(100vw - 32px));
+  padding: 18px;
+  border: 1px solid var(--ui-border);
+  border-radius: 14px;
+  background: var(--ui-sheet);
+  color: var(--ui-ink);
+}
+
+.review-ask::backdrop {
+  background: rgba(0, 0, 0, 0.35);
+}
+
+.review-ask label {
+  font-weight: 600;
+}
+
+.review-ask div {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+@media (max-width: 900px) {
+  .review-page {
+    display: block;
+    height: auto;
+  }
+
+  .review-page > header {
+    flex-wrap: wrap;
+    padding: 14px 16px;
+  }
+
+  .review-page > main:not(.story-problem) {
+    padding: 12px;
+    border-bottom: 1px solid var(--ui-border);
+  }
+
+  .review-page > main > :is(.stage, .review-source, .views-empty) {
+    height: 36vh;
+    flex: none;
+    margin: 0;
+  }
+
+  .review-tip:empty {
+    display: none;
+  }
+
+  .review-page > main > .seg {
+    align-self: stretch;
+    display: flex;
+  }
+
+  .review-page > main > .seg button {
+    flex: 1;
+    min-height: 40px;
+    padding: 0 6px;
+  }
+
+  .review-page > aside {
+    overflow: visible;
+    border-left: 0;
+  }
+
+  .keep-drop button {
+    min-height: 44px;
+    padding: 0 20px;
+  }
+}
+
+@media (max-width: 900px) {
+  html:has(.review-page) {
+    scroll-padding-bottom: 100px;
+  }
+}
+
+/* With room for both, the drawing stays in sight while the changes scroll by */
+@media (max-width: 900px) and (min-height: 700px) {
+  .review-page > main:not(.story-problem) {
+    position: sticky;
+    z-index: 2;
+    top: 0;
+    background: var(--ui-canvas);
+  }
+
+  /* So that nothing is focused behind the drawing or the buttons */
+  html:has(.review-page) {
+    scroll-padding: calc(36vh + 130px) 0 100px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .stage-svg :is(g, path, line, rect),
+  .story-steps li > * {
+    transition: none;
+  }
+}

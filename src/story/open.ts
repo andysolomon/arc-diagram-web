@@ -11,7 +11,8 @@ export const sourceKind = (d: RenderedDiagram): SourceKind =>
 
 export interface OpenedReview {
   readonly plan: ReviewPlan;
-  readonly before: RenderedDiagram;
+  /** Missing when the diagram is new. */
+  readonly before?: RenderedDiagram | undefined;
   readonly after: RenderedDiagram;
   /** Missing when the two versions can't share a drawing; `reason` says why. */
   readonly comparison?: Comparison | undefined;
@@ -22,6 +23,10 @@ export interface OpenedReview {
 export const openReview = (before: string, proposed: string, options: LiveRenderOptions): Effect.Effect<OpenedReview, ArcDiagramError> =>
   Effect.gen(function* () {
     const clean = readChangeNotes(proposed).source;
+    if (before.trim() === "") {
+      const plan = planReview("", clean, "text", []);
+      return { plan: { ...plan, changes: plan.changes.map((c) => ({ ...c, title: "A new diagram" })) }, after: yield* renderLiveDiagram(clean, options) };
+    }
     const [was, is] = yield* Effect.all([renderLiveDiagram(before, options), renderLiveDiagram(clean, options)]);
     const reason = cannotCompare(was, is);
     if (reason !== undefined || !isCurated(was) || !isCurated(is)) {

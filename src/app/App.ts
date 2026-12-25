@@ -105,6 +105,9 @@ import {
 import { compositeOver, parseColor } from "../engine/contrast.ts";
 import { DEFAULT_EXAMPLE, DIAGRAM_EXAMPLES } from "../examples/catalog.ts";
 import { SyncBrowserChrome } from "./browser-chrome.ts";
+import { SharePanel } from "./share.ts";
+import { themeCssVars } from "./ui-theme.ts";
+import { DiagramViews, VIEWS, ViewSchema } from "./views.ts";
 import {
   MountFallbackSvg,
   renderInteractiveSequenceCanvas,
@@ -118,8 +121,8 @@ import {
 } from "./curated-canvas-view.ts";
 import { renderHighlightedLine } from "./highlight.ts";
 import * as Icons from "./icons.ts";
+import { OpenDroppedFile } from "./open-file.ts";
 import {
-  buildAndSyncShareUrl,
   clearUrlHashIfPresent,
   loadInitialPersistedState,
   saveStateToLocalStorage,
@@ -908,10 +911,9 @@ const ActorRoleSchema = Schema.Literals([
   "optional",
   "security",
 ]);
-const PopoverSchema = Schema.Literals(["none", "examples", "theme", "export"]);
+const PopoverSchema = Schema.Literals(["none", "examples", "theme", "export", "share"]);
 const MobilePaneSchema = Schema.Literals(["diagram", "mermaid"]);
 const ExportKindSchema = Schema.Literals([
-  "share-url",
   "copy-svg",
   "svg",
   "svg-auto",
@@ -992,7 +994,12 @@ const ActiveDragSchema = Schema.Union([
 ]);
 
 const ModelSchema = Schema.Struct({
+  view: ViewSchema,
   source: Schema.String,
+  /** The version that was opened, which Compare sets the current one against. */
+  baseline: Schema.String,
+  /** The link this diagram was last shared as. */
+  linkId: Schema.optional(Schema.String),
   activeExampleId: Schema.String,
   historyPast: Schema.Array(Schema.String),
   historyFuture: Schema.Array(Schema.String),
@@ -1041,6 +1048,11 @@ const ModelSchema = Schema.Struct({
 type Model = typeof ModelSchema.Type;
 
 const Message = UiSchema.TaggedEnum({
+  SetView: { view: ViewSchema },
+  ComparedFromHere: {},
+  ChangedLink: { id: Schema.optional(Schema.String) },
+  OpenedFile: { name: Schema.String, source: Schema.String },
+  Said: { text: Schema.String },
   EditedSource: { value: Schema.String, selectionStart: Schema.NullOr(Schema.Number) },
   ChangedCaret: { selectionStart: Schema.NullOr(Schema.Number) },
   InsertedSnippet: { snippet: Schema.String },
@@ -1248,20 +1260,6 @@ const ExportCommand = Command.make(
   },
   ({ kind, source, activeExampleId, theme, polarity, mode, dots, showLegend, baseName }) =>
     Effect.gen(function* () {
-      if (kind === "share-url") {
-        const url = buildAndSyncShareUrl({
-          source,
-          activeExampleId,
-          theme,
-          polarity,
-          dots,
-          showLegend,
-        });
-        yield* Effect.tryPromise(() => navigator.clipboard.writeText(url)).pipe(
-          Effect.catch(() => Effect.void),
-        );
-        return Message.CompletedExport({ toast: "Shareable link copied (URL updated)" });
-      }
       if (kind === "mmd") {
         // text/plain makes iOS Safari save the file as .mmd.txt
         triggerTextDownload(source, "text/vnd.mermaid;charset=utf-8", `${baseName}.mmd`);
@@ -1367,37 +1365,6 @@ const fitCamera = (
   panX: 0,
   panY: 0,
 });
-
-const themeCssVars = (themeName: ThemeName, mode: ColorMode): Record<string, string> => {
-  const theme = resolveThemeSync(themeName, mode);
-  const t = theme.tokens;
-  const isDark = mode === "dark";
-  return {
-    "--ui-canvas": isDark ? t.paper : t.paper2,
-    "--ui-sheet": isDark ? (themeName === "arc" ? "#0e0e11" : t.paper2) : t.paper,
-    "--ui-surface": isDark ? t.paper2 : t.paper2,
-    "--ui-code-bg": isDark ? (themeName === "arc" ? "#09090c" : t.paper) : t.paper,
-    "--ui-border": t.ruleSolid,
-    "--ui-ink": t.ink,
-    "--ui-muted": t.muted,
-    "--ui-ln": isDark ? "rgba(255,255,255,0.28)" : "rgba(0,0,0,0.3)",
-    "--ui-dot": rgba(t.inkRgb, isDark ? 0.14 : 0.11),
-    "--ui-accent": t.accent,
-    "--ui-accent-ink": isDark ? "#ffffff" : "#ffffff",
-    "--ui-accent2": t.link,
-    "--ui-arc-comment": t.link,
-    "--ui-hover": isDark ? "rgba(255,255,255,0.07)" : "rgba(0,0,0,0.05)",
-    "--ui-active-bg": t.accentTint,
-    "--ui-active-ink": t.accent,
-    "--ui-active-border": rgba(t.accentRgb, 0.4),
-    "--ui-sync-bg": rgba(t.accentRgb, 0.12),
-    "--ui-shadow": isDark ? "0 8px 24px rgba(0,0,0,0.55)" : "0 6px 20px rgba(15,23,42,0.09)",
-    "--ui-shadow-lg": isDark ? "0 18px 48px rgba(0,0,0,0.72)" : "0 16px 40px rgba(15,23,42,0.14)",
-    "--ui-diagram-shadow": isDark
-      ? "0 20px 60px rgba(0,0,0,0.65)"
-      : "0 12px 36px rgba(15,23,42,0.08)",
-  };
-};
 
 /** The colour for the browser's own bars: the surface they touch, dimmed like the page while a sheet is open. */
 const browserChromeColor = (surface: string, sheetOpen: boolean): string => {
@@ -1601,16 +1568,36 @@ const pushSourceChange = (model: Model, nextSource: string) => ({
   historyFuture: [] as ReadonlyArray<string>,
 });
 
-const issueRender = (model: Model, nextSource?: string) => {
-  const source = nextSource ?? model.source;
+/** What starts over when another diagram is opened. */
+const OPENED_FRESH = {
+  linkId: undefined,
+  tool: "select",
+  selection: { _tag: "None" },
+  arrowFromActorId: undefined,
+  syncedLine: undefined,
+  popover: "none",
+  exampleFilter: "",
+  panX: 0,
+  panY: 0,
+  needsFit: true,
+  labelDraft: "",
+} as const satisfies Partial<Model>;
+
+const saveState = (model: Model, source = model.source): void =>
   saveStateToLocalStorage({
     source,
+    baseline: model.baseline,
+    linkId: model.linkId,
     activeExampleId: model.activeExampleId,
     theme: model.theme,
     polarity: model.polarity,
     dots: model.dots,
     showLegend: model.showLegend,
   });
+
+const issueRender = (model: Model, nextSource?: string) => {
+  const source = nextSource ?? model.source;
+  saveState(model, source);
   return RenderCommand.make({
     source,
     theme: model.theme,
@@ -1701,7 +1688,10 @@ export const ArcDiagramApp = Html.component({
         ? window.innerWidth > 768 && window.innerWidth <= 1024
         : false;
     const initial: Model = {
+      view: "edit",
       source: initialSource,
+      baseline: persisted?.state.baseline ?? initialSource,
+      linkId: persisted?.state.linkId,
       activeExampleId: initialExampleId,
       historyPast: [],
       historyFuture: [],
@@ -1758,6 +1748,36 @@ export const ArcDiagramApp = Html.component({
   },
 
   update: {
+    SetView: ($, { view }) =>
+      $.evolve({ view, popover: "none", selection: { _tag: "None" }, activeDrag: { _tag: "None" }, arrowFromActorId: undefined, tool: "select" }),
+
+    ComparedFromHere: ($) => {
+      const nextModel: Model = { ...$.model, baseline: $.model.source };
+      saveState(nextModel);
+      return nextModel;
+    },
+
+    ChangedLink: ($, { id }) => {
+      const nextModel: Model = { ...$.model, linkId: id };
+      saveState(nextModel);
+      return nextModel;
+    },
+
+    OpenedFile: ($, { name, source }) => {
+      clearUrlHashIfPresent();
+      const nextModel: Model = {
+        ...$.model,
+        ...pushSourceChange($.model, source),
+        ...OPENED_FRESH,
+        baseline: source,
+        activeExampleId: "custom",
+        toast: `Opened ${name}`,
+      };
+      return $.set(nextModel).run(issueRender(nextModel, source), ToastTimerCommand.make());
+    },
+
+    Said: ($, { text }) => $.evolve({ toast: text }).run(ToastTimerCommand.make()),
+
     EditedSource: ($, { value, selectionStart }) => {
       const line = computeLineFromOffset(value, selectionStart);
       let selection: CanvasSelection = { _tag: "None" };
@@ -1837,18 +1857,10 @@ export const ArcDiagramApp = Html.component({
       const nextModel: Model = {
         ...$.model,
         ...pushSourceChange($.model, ex.source),
+        ...OPENED_FRESH,
+        baseline: ex.source,
         activeExampleId: ex.id,
         theme: ex.recommendedTheme ?? $.model.theme,
-        tool: "select",
-        selection: { _tag: "None" },
-        arrowFromActorId: undefined,
-        syncedLine: undefined,
-        popover: "none",
-        exampleFilter: "",
-        panX: 0,
-        panY: 0,
-        needsFit: true,
-        labelDraft: "",
       };
       return $.set(nextModel).run(issueRender(nextModel, ex.source));
     },
@@ -1890,7 +1902,7 @@ export const ArcDiagramApp = Html.component({
     },
 
     SetMobilePane: ($, { pane }) =>
-      $.evolve({ mobilePane: pane, popover: "none", arrowFromActorId: undefined }),
+      $.evolve({ view: "edit", mobilePane: pane, popover: "none", arrowFromActorId: undefined }),
 
     ChangedMediaMobile: ($, { matches }) => {
       const layout = {
@@ -3155,6 +3167,10 @@ export const ArcDiagramApp = Html.component({
         if (ev.key === "Escape") return Message.ClearSelection();
         if (ev.editable) return undefined;
 
+        const view = VIEWS[Number(ev.key) - 1]?.[0];
+        if (view !== undefined && !mod && !ev.alt) return Message.SetView({ view });
+        if (model.view !== "edit") return undefined;
+
         const lower = ev.key.toLowerCase();
         if (lower === "v") return Message.SetTool({ tool: "select" });
         if (lower === "h") return Message.SetTool({ tool: "hand" });
@@ -4043,6 +4059,25 @@ export const ArcDiagramApp = Html.component({
             )
           : undefined,
 
+        model.popover === "share"
+          ? SharePanel(h, {
+              props: {
+                source: model.source,
+                theme: model.theme,
+                polarity: model.polarity,
+                dots: model.dots,
+                showLegend: model.showLegend,
+                exampleId: model.activeExampleId,
+                linkId: model.linkId,
+              },
+              onEmit: {
+                Said: ({ text }) => Message.Said({ text }),
+                LinkChanged: ({ id }) => Message.ChangedLink({ id }),
+                Closed: () => Message.SetPopover({ popover: "none" }),
+              },
+            })
+          : undefined,
+
         model.popover === "export"
           ? h.div.class("popover-card popover-top-right").children(
               h.div
@@ -4055,15 +4090,6 @@ export const ArcDiagramApp = Html.component({
                     .children(Icons.XIcon(h)),
                 ),
               h.div.class("menu-list").children(
-                h.button
-                  .class("menu-item")
-                  .on("click", Message.TriggerExport({ kind: "share-url" }))
-                  .children(
-                    h.span
-                      .style({ display: "inline-flex", alignItems: "center", gap: "8px" })
-                      .children(Icons.LinkIcon(h), "Copy shareable link"),
-                    h.span.class("menu-item-meta").children("URL"),
-                  ),
                 h.button
                   .class("menu-item")
                   .on("click", Message.TriggerExport({ kind: "copy-svg" }))
@@ -4121,10 +4147,42 @@ export const ArcDiagramApp = Html.component({
       );
     };
 
+    const renderViewSwitch = () =>
+      h.nav
+        .class("seg view-switch")
+        .attr("aria-label", "View")
+        .children(
+          ...VIEWS.map(([view, name], i) =>
+            h.button
+              .attrs({ type: "button", "aria-pressed": `${model.view === view}`, title: `${name} (${i + 1})` })
+              .on("click", Message.SetView({ view }))
+              .children(name),
+          ),
+        );
+
+    /** Walk, Compare or Text, in place of the editing canvas. */
+    const renderOtherView = (view: Exclude<Model["view"], "edit">) =>
+      DiagramViews(h, {
+        props: { view, source: model.source, baseline: model.baseline, theme: model.theme, mode: effectiveMode },
+        onEmit: {
+          Said: ({ text }) => Message.Said({ text }),
+          ComparedFromHere: () => Message.ComparedFromHere(),
+        },
+      });
+
+    const openDroppedFile = OpenDroppedFile().pipe(
+      Mount.map((file) =>
+        file._tag === "Opened"
+          ? Message.OpenedFile({ name: file.name, source: file.source })
+          : Message.Said({ text: `There’s no Mermaid source in ${file.name}` }),
+      ),
+    );
+
     /* ========================================================================
      * MOBILE LAYOUT (<= 768px): STRICTLY SINGLE-VIEW (DIAGRAM OR MERMAID)
      * ======================================================================== */
     if (model.isMobile) {
+      const showsPane = (pane: Model["mobilePane"]): boolean => model.view === "edit" && model.mobilePane === pane;
       return h.div
         .class("arc-app")
         .style(cssVars)
@@ -4137,13 +4195,13 @@ export const ArcDiagramApp = Html.component({
               .attr("role", "tablist")
               .children(
                 h.button
-                  .class("mobile-seg-btn", model.mobilePane === "diagram" && "is-active")
-                  .attrs({ role: "tab", "aria-selected": model.mobilePane === "diagram" ? "true" : "false" })
+                  .class("mobile-seg-btn", showsPane("diagram") && "is-active")
+                  .attrs({ role: "tab", "aria-selected": `${showsPane("diagram")}` })
                   .on("click", Message.SetMobilePane({ pane: "diagram" }))
                   .children(Icons.ShapesIcon(h), "Diagram"),
                 h.button
-                  .class("mobile-seg-btn", model.mobilePane === "mermaid" && "is-active")
-                  .attrs({ role: "tab", "aria-selected": model.mobilePane === "mermaid" ? "true" : "false" })
+                  .class("mobile-seg-btn", showsPane("mermaid") && "is-active")
+                  .attrs({ role: "tab", "aria-selected": `${showsPane("mermaid")}` })
                   .on("click", Message.SetMobilePane({ pane: "mermaid" }))
                   .children(Icons.CodeIcon(h), "Mermaid"),
               ),
@@ -4166,8 +4224,19 @@ export const ArcDiagramApp = Html.component({
             ),
           ),
 
-          h.main.class("mobile-body").children(
-            model.mobilePane === "diagram"
+          h.div.class("mobile-views").children(
+            renderViewSwitch(),
+            h.button
+              .class("mobile-icon-btn")
+              .attr("aria-label", "Share")
+              .on("click", Message.SetPopover({ popover: "share" }))
+              .children(Icons.LinkIcon(h)),
+          ),
+
+          h.main.class("mobile-body").onMount(openDroppedFile).children(
+            model.view !== "edit"
+              ? renderOtherView(model.view)
+              : model.mobilePane === "diagram"
               ? h.div
                   .class("mobile-canvas-stage", model.dots && "has-dots")
                   .onMount(
@@ -4340,8 +4409,12 @@ export const ArcDiagramApp = Html.component({
       .style(cssVars)
       .onMount(SyncBrowserChrome({ color: browserChromeColor(cssVars["--ui-canvas"]!, model.popover !== "none") }))
       .children(
+      h.div.class("drop-target").onMount(openDroppedFile).children("Drop it to open the diagram inside"),
+      renderViewSwitch(),
+      model.view !== "edit" ? renderOtherView(model.view) : undefined,
+
       // Full-bleed interactive canvas
-      h.div
+      model.view !== "edit" ? undefined : h.div
         .class(
           "canvas-stage",
           model.dots && "has-dots",
@@ -4385,7 +4458,9 @@ export const ArcDiagramApp = Html.component({
         ),
 
       // Left Mermaid Floating Sheet OR Minimized Top-Left Pill
-      model.sidebarOpen
+      model.view !== "edit"
+        ? undefined
+        : model.sidebarOpen
         ? h.aside.class("editor-sheet").attr("aria-label", "Mermaid editor").children(
             h.div.class("sheet-header").children(
               h.div.class("sheet-header-left").children(
@@ -4485,9 +4560,8 @@ export const ArcDiagramApp = Html.component({
           h.span.class("pill-sep"),
           h.button
             .class("icon-btn")
-            .attr("title", "Copy shareable link")
-            .attr("aria-label", "Share link")
-            .on("click", Message.TriggerExport({ kind: "share-url" }))
+            .attr("title", "Share as a link, a README picture or text")
+            .on("click", Message.SetPopover({ popover: "share" }))
             .children(Icons.LinkIcon(h), "Share"),
           h.button
             .class("icon-btn is-accent")
@@ -4497,7 +4571,7 @@ export const ArcDiagramApp = Html.component({
       ),
 
       // Bottom Unified HUD (Semantic Tool Dock + Zoom Controls — never overlap)
-      h.div.class("bottom-dock-stack", desktopHasSidebar && "with-sidebar").children(
+      model.view !== "edit" ? undefined : h.div.class("bottom-dock-stack", desktopHasSidebar && "with-sidebar").children(
         renderToolSubBar(),
         h.div.class("bottom-hud-row").children(
           h.div.class("floating-pill tool-dock").children(

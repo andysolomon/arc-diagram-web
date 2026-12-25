@@ -647,7 +647,8 @@ export const planReview = (beforeSource: string, proposed: string, kind: SourceK
     kind,
     before,
     after,
-    changes: ordered,
+    // Tidying is the least of it, so it comes last
+    changes: [...ordered.filter((c) => c.id !== TIDY), ...ordered.filter((c) => c.id === TIDY)],
     rows: rows.map((row, i): Row => ({
       text: (row.after ?? row.before)!.text,
       side: row.before !== undefined && row.after !== undefined ? "same" : row.before !== undefined ? "before" : "after",

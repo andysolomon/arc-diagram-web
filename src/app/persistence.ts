@@ -9,6 +9,9 @@ export interface PersistedAppState {
   readonly polarity: Polarity;
   readonly dots: boolean;
   readonly showLegend: boolean;
+  /** The version that was opened, and the link it was shared as. Kept on this device only. */
+  readonly baseline?: string | undefined;
+  readonly linkId?: string | undefined;
 }
 
 const STORAGE_KEY = "arc-diagram-web:v1:state";
@@ -75,6 +78,8 @@ const validatePersisted = (raw: unknown): PersistedAppState | undefined => {
     polarity,
     dots,
     showLegend,
+    ...(typeof obj["b"] === "string" ? { baseline: obj["b"] } : {}),
+    ...(typeof obj["i"] === "string" ? { linkId: obj["i"] } : {}),
   };
 };
 
@@ -151,25 +156,13 @@ export const saveStateToLocalStorage = (state: PersistedAppState): void => {
         p: state.polarity,
         d: state.dots,
         l: state.showLegend,
+        b: state.baseline,
+        i: state.linkId,
       }),
     );
   } catch {
     // Ignore quota or storage restrictions
   }
-};
-
-/**
- * Updates the browser URL hash (without creating history spam) and returns the full shareable URL.
- */
-export const buildAndSyncShareUrl = (state: PersistedAppState): string => {
-  const hash = encodeStateToHash(state);
-  if (typeof window === "undefined") return hash;
-  try {
-    window.history.replaceState(null, "", hash);
-  } catch {
-    // Ignore history API restrictions
-  }
-  return `${window.location.origin}${window.location.pathname}${window.location.search}${hash}`;
 };
 
 /**
