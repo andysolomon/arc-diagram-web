@@ -1,5 +1,6 @@
 import type { ErModel, ErRelationship } from "./diagrams/er/model.ts";
 import type { FlowEdge, FlowchartModel } from "./diagrams/flowchart/model.ts";
+import type { PadAnnotation } from "./positions.ts";
 import type { ActorRole } from "./themes.ts";
 
 export type FlowEdgeStyleOp = "-->" | "-.->" | "==>" | "---" | "<-->";
@@ -125,6 +126,84 @@ export const toggleCuratedFocalNode = (source: string, nodeId: string): string =
     lines.splice(insertAt, 0, `  %% @arc focal-node: ${nodeId}`);
   }
   return lines.join("\n");
+};
+
+/* ============================================================================
+ * PINNED POSITIONS (Flowchart, State, ER)
+ * ============================================================================ */
+
+const PIN_LINE_RE = /^\s*%%\s*@arc\s+pos\s+(\S+)(?:\s|$)/i;
+
+/** A coordinate as it is written in a pin: at most two decimals, and no trailing zeros. */
+const pinNumber = (value: number): string => String(Math.round(value * 100) / 100);
+
+const PAD_LINE_RE = /^\s*%%\s*@arc\s+pad\s+(\S+)(?:\s|$)/i;
+
+const isHandLayoutLine = (line: string): boolean => PIN_LINE_RE.test(line) || PAD_LINE_RE.test(line);
+
+/** Whether the source places any node or entity by hand, or resizes any group. */
+export const hasCuratedPins = (source: string): boolean => source.split(/\r?\n/).some(isHandLayoutLine);
+
+/** Removes the size a subgraph or composite state was given, so it fits its contents again. */
+export const clearCuratedGroupPad = (source: string, id: string): string => {
+  const lines = source.split(/\r?\n/);
+  const kept = lines.filter((line) => PAD_LINE_RE.exec(line)?.[1] !== id);
+  return kept.length === lines.length ? source : kept.join("\n");
+};
+
+/**
+ * Resizes a subgraph or composite state: writes `%% @arc pad <id> <top> <right> <bottom> <left>`,
+ * how far each side is from where the automatic layout draws it, or changes the line it already
+ * has. Four zeros is the automatic size, which needs no line.
+ */
+export const setCuratedGroupPad = (source: string, id: string, pad: PadAnnotation): string => {
+  const sides = [pad.top, pad.right, pad.bottom, pad.left];
+  if (!/^\S+$/.test(id) || !sides.every(Number.isFinite)) return source;
+  const text = sides.map(pinNumber);
+  if (text.every((n) => Number(n) === 0)) return clearCuratedGroupPad(source, id);
+  const lines = source.split(/\r?\n/);
+  const at = lines.findIndex((line) => PAD_LINE_RE.exec(line)?.[1] === id);
+  if (at < 0) {
+    lines.splice(findArcAnnotationInsertIndex(lines), 0, `  %% @arc pad ${id} ${text.join(" ")}`);
+    return lines.join("\n");
+  }
+  const indent = /^(\s*)/.exec(lines[at] ?? "")?.[1] ?? "  ";
+  lines[at] = `${indent}%% @arc pad ${id} ${text.join(" ")}`;
+  return lines.filter((line, i) => i <= at || PAD_LINE_RE.exec(line)?.[1] !== id).join("\n");
+};
+
+/**
+ * Pins a node or entity: writes `%% @arc pos <id> <x> <y>`, the centre it is drawn at, or moves
+ * the pin it already has. An id with a space in it cannot be written and is left alone.
+ */
+export const setCuratedPin = (source: string, id: string, x: number, y: number): string => {
+  if (!/^\S+$/.test(id) || !Number.isFinite(x) || !Number.isFinite(y)) return source;
+  const lines = source.split(/\r?\n/);
+  const at = lines.findIndex((line) => PIN_LINE_RE.exec(line)?.[1] === id);
+  if (at >= 0) {
+    const indent = /^(\s*)/.exec(lines[at] ?? "")?.[1] ?? "  ";
+    const next = `${indent}%% @arc pos ${id} ${pinNumber(x)} ${pinNumber(y)}`;
+    if (next === lines[at]) return source;
+    lines[at] = next;
+    // A second pin for the same id further down would win when the source is read again.
+    return lines.filter((line, i) => i <= at || PIN_LINE_RE.exec(line)?.[1] !== id).join("\n");
+  }
+  lines.splice(findArcAnnotationInsertIndex(lines), 0, `  %% @arc pos ${id} ${pinNumber(x)} ${pinNumber(y)}`);
+  return lines.join("\n");
+};
+
+/** Unpins one node or entity, which goes back to where the automatic layout puts it. */
+export const clearCuratedPin = (source: string, id: string): string => {
+  const lines = source.split(/\r?\n/);
+  const kept = lines.filter((line) => PIN_LINE_RE.exec(line)?.[1] !== id);
+  return kept.length === lines.length ? source : kept.join("\n");
+};
+
+/** Removes every pin and every group size, so the whole diagram is laid out automatically again. */
+export const clearCuratedPins = (source: string): string => {
+  const lines = source.split(/\r?\n/);
+  const kept = lines.filter((line) => !isHandLayoutLine(line));
+  return kept.length === lines.length ? source : kept.join("\n");
 };
 
 const edgeMatchesPair = (
@@ -556,7 +635,13 @@ const findNextId = (existing: ReadonlySet<string>, prefix: string): string => {
 export const addCuratedFlowNode = (
   source: string,
   model: FlowchartModel,
-): { readonly source: string; readonly nodeId: string; readonly line: number } => {
+): {
+  readonly source: string;
+  readonly nodeId: string;
+  readonly line: number;
+  /** The node the new one is joined to, when there was one. */
+  readonly afterId: string | undefined;
+} => {
   const existing = new Set([
     ...model.nodes.map((n) => n.id),
     ...model.clusters.map((c) => c.id),
@@ -572,7 +657,7 @@ export const addCuratedFlowNode = (
     const last = [...model.nodes].reverse().find((n) => n.shape !== "note");
     const lineText = last !== undefined ? `  ${last.id} --> ${id}[New Step]` : `  ${id}[New Step]`;
     lines.splice(insertAt, 0, lineText);
-    return { source: lines.join("\n"), nodeId: id, line: insertAt + 1 };
+    return { source: lines.join("\n"), nodeId: id, line: insertAt + 1, afterId: last?.id };
   }
 
   const id = findNextId(existing, "State");
@@ -581,7 +666,7 @@ export const addCuratedFlowNode = (
     .find((n) => n.shape === "round" && n.cluster === undefined);
   const lineText = lastState !== undefined ? `  ${lastState.id} --> ${id} : next` : `  [*] --> ${id}`;
   lines.splice(insertAt, 0, lineText);
-  return { source: lines.join("\n"), nodeId: id, line: insertAt + 1 };
+  return { source: lines.join("\n"), nodeId: id, line: insertAt + 1, afterId: lastState?.id };
 };
 
 export const insertCuratedFlowEdge = (
@@ -970,7 +1055,7 @@ const ARC_EDGE_ENTRY_RE = /^([^\s>]+?)\s*[-.=]+>\s*([^\s>]+)$/;
 
 /** Removes every `%% @arc` reference to a node or entity that no longer exists. */
 const dropIdFromArcAnnotations = (lines: ReadonlyArray<string>, id: string): Array<string> => {
-  const nodeRe = new RegExp(`^\\s*%%\\s*@arc\\s+node\\s+${escapeRegex(id)}(\\s|$)`, "i");
+  const nodeRe = new RegExp(`^\\s*%%\\s*@arc\\s+(?:node|pos)\\s+${escapeRegex(id)}(\\s|$)`, "i");
   const out: Array<string> = [];
   for (const raw of lines) {
     if (nodeRe.test(raw)) continue;
@@ -1009,7 +1094,7 @@ const renameIdInArcAnnotations = (
   id: string,
   nextId: string,
 ): Array<string> => {
-  const nodeRe = new RegExp(`^(\\s*%%\\s*@arc\\s+node\\s+)${escapeRegex(id)}(\\s.*|)$`, "i");
+  const nodeRe = new RegExp(`^(\\s*%%\\s*@arc\\s+(?:node|pos)\\s+)${escapeRegex(id)}(\\s.*|)$`, "i");
   return lines.map((raw) => {
     const node = nodeRe.exec(raw);
     if (node !== null) return `${node[1]}${nextId}${node[2]}`;
@@ -1457,7 +1542,7 @@ export const unwrapCuratedFlowCluster = (
     }
     out.push(raw);
   });
-  return out.join("\n");
+  return clearCuratedGroupPad(out.join("\n"), clusterId);
 };
 
 /**

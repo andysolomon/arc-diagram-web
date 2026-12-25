@@ -13,6 +13,7 @@ import {
 } from "../engine/diagrams/sequence/layout.ts";
 import { estimateTextWidth } from "../engine/diagrams/shared/text.ts";
 import { actorTreatment, rgba, type ResolvedTheme } from "../engine/themes.ts";
+import type { PadAnnotation } from "../engine/positions.ts";
 
 export type CanvasTool = "select" | "hand" | "actor" | "arrow" | "fragment" | "note";
 
@@ -40,6 +41,35 @@ export type BoxResizeHandle = "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w";
 
 export type ActiveCanvasDrag =
   | { readonly _tag: "None" }
+  | {
+      /** A Flowchart node, State or ER entity being dragged to a new place, where it is then pinned. */
+      readonly _tag: "CuratedNode";
+      readonly nodeId: string;
+      /** Its centre, in the frame pinned positions are written in. */
+      readonly x: number;
+      readonly y: number;
+      /** Its centre on the canvas as it is on screen, to keep the node still there when the canvas is resized on the drop. */
+      readonly canvasX: number;
+      readonly canvasY: number;
+      /** The node it is lined up with across, and the one it is lined up with down. */
+      readonly alignXId: string | undefined;
+      readonly alignYId: string | undefined;
+      /** Whether dropping it here moves it to another group, and which (none for out of every group). */
+      readonly regroup: boolean;
+      readonly dropClusterId: string | undefined;
+      /** Dropped, and waiting for the diagram to be drawn again from the new source. */
+      readonly settling: boolean;
+    }
+  | {
+      /** A side or corner of a subgraph or composite state being dragged. */
+      readonly _tag: "GroupResize";
+      readonly groupId: string;
+      readonly handle: BoxResizeHandle;
+      /** How far each side is from where the automatic layout draws it. */
+      readonly pad: PadAnnotation;
+      /** Dropped, and waiting for the diagram to be drawn from the new source. */
+      readonly settling: boolean;
+    }
   | {
       /** One end of a Flowchart edge, State transition or ER relationship being dragged to a new node. */
       readonly _tag: "CuratedEndpoint";

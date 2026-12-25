@@ -299,3 +299,42 @@ test("review: lines taken out of or put into any example still draw, whatever is
   }
   assert.equal(reviewed.size, 5, "every curated type was reviewed");
 });
+
+test("review: what was put by hand is there in both drawings, and its place goes with it", async () => {
+  const before = "flowchart LR\n  subgraph Core\n    A[Web] --> B[API]\n  end\n  B --> C[Stripe]\n";
+  const after = `flowchart LR
+  %% @arc pos Queue 420 420
+  %% @arc pos B 300 260
+  %% @arc pad Core 10 40 10 10
+  subgraph Core
+    A[Web] --> B[API]
+  end
+  B --> Queue[[Queue]]
+  Queue --> C[Stripe]
+`;
+  const review = await Effect.runPromise(openReview(before, after, { theme: "arc", mode: "dark", dots: false, showLegend: false }));
+  assert.ok(review.comparison !== undefined);
+  const boxes = (svg: string): ReadonlyMap<string, ReadonlyArray<number>> =>
+    new Map(
+      [...svg.matchAll(/<g[^>]*data-node-id="([^"]+)"[^>]*>[\s\S]*?<rect([^>]*)>/g)].map(([, id, rect]) => [
+        id!,
+        ["x", "y", "width", "height"].map((k) => Number(new RegExp(`\\b${k}="([-\\d.]+)"`).exec(rect!)?.[1])),
+      ]),
+    );
+  const [was, is] = [boxes(review.comparison.beforeSvg), boxes(review.comparison.afterSvg)];
+  assert.deepEqual(was, is);
+  const centre = (id: string): readonly [number, number] => {
+    const [x, y, w, h] = is.get(id)!;
+    return [x! + w! / 2, y! + h! / 2];
+  };
+  const [queue, api] = [centre("Queue"), centre("B")];
+  assert.deepEqual([queue[0] - api[0], queue[1] - api[1]].map(Math.round), [120, 160]);
+
+  const queueChange = review.plan.changes.find((c) => /Queue/.test(c.title))!;
+  const all = review.plan.changes.map((c) => c.id);
+  assert.match(applyReview(review.plan, new Set(all)), /pos Queue 420 420/);
+  const without = applyReview(review.plan, decide(review.plan, new Set(all), queueChange.id, false));
+  assert.doesNotMatch(without, /Queue/);
+  assert.match(without, /pos B 300 260/);
+  assert.match(without, /pad Core 10 40 10 10/);
+});

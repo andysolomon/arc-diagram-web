@@ -29,6 +29,8 @@ Anyone with an address can open it, and nobody can list them. The Worker (`src/s
   - **State diagrams**: composite states, parallel regions, forks/joins/choices, notes, titled `%% @arc band` strips, folding, and editable draw.io export. Canvas editing: add, rename and delete states and notes; add, relabel, reverse, reconnect and delete transitions; rename composite states.
   - **Entity Relationship (ER) diagrams**: entity cards with PK/FK/UK rows, field-level port attachment, crow's feet, join-table styling, hub columns & folding, untangled trunks, and editable draw.io export. Canvas editing: add, rename and delete entities; add, edit and delete fields; relate entities; change cardinality and identifying, relabel, reconnect and delete relationships.
   - **Class diagrams**: drawn in the Arc style. There is no canvas editing for them yet, so change the Mermaid.
+  - **Free positioning** in Flowcharts, State diagrams and ER diagrams: drag a node or entity to put it where you want. Its place is saved in the source as `%% @arc pos <id> <x> <y>`, the rest stays laid out automatically, and every export draws it there. **Re-layout** clears the pins; the pin button in the inspector clears one. Dropping a Flowchart node on a subgraph moves it into that group.
+  - **Resizing groups** in Flowcharts and State diagrams: click a subgraph or composite state and drag a side or corner. Its contents stay put, whatever it reaches makes way, and it never gets smaller than its contents. The extra room is saved as `%% @arc pad <id> <top> <right> <bottom> <left>`; **Fit to contents** in the inspector, or **Re-layout**, clears it.
 - **Automatic Mermaid fallback** for Git Graph, Gantt, Timeline, User Journey, Mindmap, Pie, Quadrant, and any diagram opting out of curated layout, with warnings surfaced cleanly.
 - **Minimizable floating Mermaid editor (`Cmd+\` / `Ctrl+\`)** with live line sync, click-to-select inspection, `%% @arc` semantic role/focal annotations, localStorage autosave, and shareable URL hashes.
 - **Responsive Desktop, iPad, and iPhone modes**: mobile uses a clean single-view `Diagram | Mermaid` switcher without split-screen clutter.
@@ -55,3 +57,5 @@ To send reviews and links from `arc-diagram` to a local server, set `ARC_DIAGRAM
 
 Most of `src/engine` is copied from the `arc-diagram` skill, and `src/engine/engine-manifest.json` lists those files. Change them in arc-skills, then run
 `npm run engine:sync -- <path to arc-skills>`. A test fails when a copied file was edited here.
+
+Pinned positions and group sizes (`positions.ts`, `pinned-layout.ts`, `group-resize.ts`) are only here so far. The skill lays those diagrams out automatically.

@@ -18,6 +18,8 @@ import type {
 } from "../engine/diagrams/sequence/model.ts";
 import { estimateTextWidth } from "../engine/diagrams/shared/text.ts";
 import type { ArcDiagramError } from "../engine/errors.ts";
+import { pinErLayout, pinFlowchartLayout } from "../engine/pinned-layout.ts";
+import type { PinState } from "../engine/pipeline.ts";
 import { drawPlaced, type Placed } from "./draw.ts";
 import {
   actorName,
@@ -247,9 +249,16 @@ const reworded = (room: PositionedFlowNode, node: FlowNode, own: PositionedFlowN
   };
 };
 
+/** One version as it was drawn. A class diagram has nothing pinned. */
+interface Drawn<M, L> {
+  readonly model: M;
+  readonly layout: L;
+  readonly pinned?: Pick<PinState<L>, "pins" | "pads"> | undefined;
+}
+
 const flowUnion = (
-  a: { readonly model: FlowchartModel; readonly layout: FlowchartLayout },
-  b: { readonly model: FlowchartModel; readonly layout: FlowchartLayout },
+  a: Drawn<FlowchartModel, FlowchartLayout>,
+  b: Drawn<FlowchartModel, FlowchartLayout>,
   kind: "flowchart" | "class",
 ): Effect.Effect<Union<Extract<Placed, { kind: "flowchart" | "class" }>>, ArcDiagramError> =>
   Effect.gen(function* () {
@@ -328,11 +337,14 @@ const flowUnion = (
     });
 
     const union: FlowchartModel = { ...b.model, nodes, edges, clusters };
-    const layout = yield* layoutFlowchart(union, { showLegend: false }).pipe(
+    const automatic = yield* layoutFlowchart(union, { showLegend: false }).pipe(
       Effect.catch((cause) =>
         union.bands === undefined ? Effect.fail(cause) : layoutFlowchart({ ...union, bands: undefined }, { showLegend: false }),
       ),
     );
+    // What the newer version has put by hand is there in both drawings. The rest makes way.
+    const layout =
+      b.pinned === undefined ? automatic : pinFlowchartLayout(union, automatic, b.pinned.pins, { pads: b.pinned.pads }).layout;
 
     const version = (side: "before" | "after"): Extract<Placed, { kind: "flowchart" | "class" }> => {
       const own = side === "before" ? a : b;
@@ -397,8 +409,8 @@ const pairRelationships = (before: ReadonlyArray<ErRelationship>, after: Readonl
 };
 
 const erUnion = (
-  a: { readonly model: ErModel; readonly layout: ErLayout },
-  b: { readonly model: ErModel; readonly layout: ErLayout },
+  a: Drawn<ErModel, ErLayout>,
+  b: Drawn<ErModel, ErLayout>,
 ): Effect.Effect<Union<Extract<Placed, { kind: "er" }>>, ArcDiagramError> =>
   Effect.gen(function* () {
     const parts: Array<PartChange> = [];
@@ -473,7 +485,7 @@ const erUnion = (
     });
 
     const union: ErModel = { ...b.model, entities, relationships };
-    const layout = yield* layoutErDiagram(union, { showLegend: false });
+    const layout = pinErLayout(union, yield* layoutErDiagram(union, { showLegend: false }), b.pinned?.pins ?? {}).layout;
     const version = (side: "before" | "after"): Extract<Placed, { kind: "er" }> => {
       const own = side === "before" ? a : b;
       const other = side === "before" ? b : a;

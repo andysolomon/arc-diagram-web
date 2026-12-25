@@ -159,6 +159,12 @@ body,
   max-width: none;
 }
 
+/* A node dragged past the edge of the sheet stays in view until it is dropped and the sheet is resized around it. */
+.curated-svg-host.is-moving,
+.curated-svg-host.is-moving > svg {
+  overflow: visible;
+}
+
 .ia-overlay-svg {
   position: absolute;
   inset: 0;
@@ -172,6 +178,14 @@ body,
 
 .ia-curated-hit {
   cursor: pointer;
+}
+
+.ia-svg.tool-select [data-curated-drag] {
+  cursor: grab;
+}
+
+.curated-svg-host.is-moving [data-curated-drag] {
+  cursor: grabbing;
 }
 
 .ia-svg.tool-arrow .ia-actor-card,

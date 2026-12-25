@@ -12,7 +12,7 @@ import type {
 import type { FlowchartModel } from "../engine/diagrams/flowchart/model.ts";
 import { renderFlowchartSvgView } from "../engine/diagrams/flowchart/view.ts";
 import { rgba, type ResolvedTheme } from "../engine/themes.ts";
-import type { ActiveCanvasDrag, CanvasSelection, CanvasTool } from "./canvas-view.ts";
+import type { ActiveCanvasDrag, BoxResizeHandle, CanvasSelection, CanvasTool } from "./canvas-view.ts";
 
 export interface FlowchartCanvasCallbacks<Msg> {
   readonly onSelectNode: (nodeId: string) => Msg;
@@ -105,6 +105,65 @@ const renderEndpointHandles = <Msg>(
   );
 };
 
+type NodeDrag = Extract<ActiveCanvasDrag, { readonly _tag: "CuratedNode" }>;
+
+interface Centred extends Box {
+  readonly id: string;
+}
+
+/**
+ * What shows while a node is dragged: a dashed line through each node it is lined up with, and the
+ * outline of the node itself in the accent colour.
+ */
+const renderDragGuides = <Msg>(
+  h: Html.H<Msg>,
+  theme: ResolvedTheme,
+  drag: NodeDrag | undefined,
+  boxes: ReadonlyArray<Centred>,
+) => {
+  if (drag === undefined || drag.settling) return undefined;
+  const moving = boxes.find((b) => b.id === drag.nodeId);
+  if (moving === undefined) return undefined;
+  const t = theme.tokens;
+  const cx = moving.x + moving.width / 2;
+  const cy = moving.y + moving.height / 2;
+  const guide = (x1: number, y1: number, x2: number, y2: number) =>
+    h.line.attrs({
+      "data-curated-guide": Math.abs(x1 - x2) < 0.01 ? "x" : "y",
+      x1: String(x1),
+      y1: String(y1),
+      x2: String(x2),
+      y2: String(y2),
+      stroke: t.accent,
+      "stroke-width": "1",
+      "stroke-dasharray": "5 4",
+      "pointer-events": "none",
+    });
+  const withX = boxes.find((b) => b.id === drag.alignXId);
+  const withY = boxes.find((b) => b.id === drag.alignYId);
+  return h.g.attr("pointer-events", "none").children(
+    withX !== undefined
+      ? guide(cx, Math.min(moving.y, withX.y) - 16, cx, Math.max(moving.y + moving.height, withX.y + withX.height) + 16)
+      : undefined,
+    withY !== undefined
+      ? guide(Math.min(moving.x, withY.x) - 16, cy, Math.max(moving.x + moving.width, withY.x + withY.width) + 16, cy)
+      : undefined,
+  );
+};
+
+/** A small dot on the corner of each node that was placed by hand. Editor only: exports do not draw it. */
+const renderPinMark = <Msg>(h: Html.H<Msg>, theme: ResolvedTheme, box: Box) =>
+  h.circle.attrs({
+    "data-curated-pin": "true",
+    cx: String(box.x + box.width - 3),
+    cy: String(box.y + 3),
+    r: "3",
+    fill: theme.tokens.link,
+    stroke: theme.tokens.paper,
+    "stroke-width": "1.2",
+    "pointer-events": "none",
+  });
+
 const renderFlowNodeHit = <Msg>(
   h: Html.H<Msg>,
   pn: PositionedFlowNode,
@@ -113,6 +172,8 @@ const renderFlowNodeHit = <Msg>(
   connectFrom: boolean,
   snapTarget: boolean,
   tool: CanvasTool,
+  movable: boolean,
+  pinned: boolean,
   cb: FlowchartCanvasCallbacks<Msg>,
 ) => {
   const t = theme.tokens;
@@ -130,7 +191,7 @@ const renderFlowNodeHit = <Msg>(
 
   return h.g
     .class("ia-curated-hit", selected && "is-selected")
-    .attr("data-curated-node", pn.node.id)
+    .attrs({ "data-curated-node": pn.node.id, "data-curated-drag": movable ? pn.node.id : undefined })
     .on("click", handleClick)
     .on("pointerenter", () => cb.onHoverNode(pn.node.id))
     .on("pointerleave", () => cb.onHoverNode(undefined))
@@ -149,6 +210,7 @@ const renderFlowNodeHit = <Msg>(
             "pointer-events": "none",
           })
         : undefined,
+      pinned ? renderPinMark(h, theme, pn) : undefined,
       h.rect.attrs({
         x: String(hitX),
         y: String(hitY),
@@ -160,12 +222,75 @@ const renderFlowNodeHit = <Msg>(
     );
 };
 
-/** A subgraph or composite state is picked up by its title, the one part of it nothing else is drawn on. */
+/**
+ * The handles on the corners and sides of the selected subgraph or composite state. They keep about
+ * the same size on screen at any zoom, and a side too short for three of them has only its corners.
+ */
+const renderGroupHandles = <Msg>(
+  h: Html.H<Msg>,
+  theme: ResolvedTheme,
+  pc: PositionedFlowCluster,
+  zoom: number,
+  active: BoxResizeHandle | undefined,
+) => {
+  const t = theme.tokens;
+  const k = Math.min(3, Math.max(1, 0.9 / zoom));
+  const box = { x: pc.x - 3, y: pc.y - 3, width: pc.width + 6, height: pc.height + 6 };
+  const handle = (dir: BoxResizeHandle, x: number, y: number) => {
+    const corner = dir.length === 2;
+    const w = (corner ? 10 : dir === "n" || dir === "s" ? 24 : 7) * k;
+    const ht = (corner ? 10 : dir === "n" || dir === "s" ? 7 : 24) * k;
+    const reach = 7 * k;
+    return h.g
+      .class(`ia-resize-handle ia-resize-${dir}`)
+      .attrs({ "data-resize-group": pc.cluster.id, "data-group-handle": dir })
+      .children(
+        h.rect.attrs({
+          x: String(x - w / 2 - reach),
+          y: String(y - ht / 2 - reach),
+          width: String(w + 2 * reach),
+          height: String(ht + 2 * reach),
+          fill: "transparent",
+        }),
+        h.rect.class("ia-resize-shape").attrs({
+          x: String(x - w / 2),
+          y: String(y - ht / 2),
+          width: String(w),
+          height: String(ht),
+          rx: String((corner ? 2.5 : 3.5) * k),
+          fill: t.paper,
+          stroke: active === dir ? t.accent : t.link,
+          "stroke-width": String(1.8 * k),
+        }),
+      );
+  };
+  const { x, y } = box;
+  const right = x + box.width;
+  const foot = y + box.height;
+  const cx = x + box.width / 2;
+  const cy = y + box.height / 2;
+  const wide = box.width >= 84 * k;
+  const tall = box.height >= 84 * k;
+  return h.g.children(
+    wide ? handle("n", cx, y) : undefined,
+    wide ? handle("s", cx, foot) : undefined,
+    tall ? handle("e", right, cy) : undefined,
+    tall ? handle("w", x, cy) : undefined,
+    handle("nw", x, y),
+    handle("ne", right, y),
+    handle("se", right, foot),
+    handle("sw", x, foot),
+  );
+};
+
+/** A subgraph or composite state is picked up by its title, or with the Select tool by any empty part of it. */
 const renderFlowClusterHit = <Msg>(
   h: Html.H<Msg>,
   pc: PositionedFlowCluster,
   theme: ResolvedTheme,
   selected: boolean,
+  dropTarget: boolean,
+  tool: CanvasTool,
   cb: FlowchartCanvasCallbacks<Msg>,
 ) =>
   h.g
@@ -173,17 +298,29 @@ const renderFlowClusterHit = <Msg>(
     .attr("data-curated-cluster", pc.cluster.id)
     .on("click", () => cb.onSelectCluster(pc.cluster.id))
     .children(
-      selected
+      selected || dropTarget
         ? h.rect.attrs({
+            "data-curated-drop": dropTarget ? "true" : undefined,
             x: String(pc.x - 3),
             y: String(pc.y - 3),
             width: String(pc.width + 6),
             height: String(pc.height + 6),
             rx: "12",
-            fill: "none",
-            stroke: theme.tokens.link,
+            fill: dropTarget ? rgba(theme.tokens.accentRgb, 0.08) : "none",
+            stroke: dropTarget ? theme.tokens.accent : theme.tokens.link,
             "stroke-width": "1.8",
+            "stroke-dasharray": dropTarget ? "5 3" : undefined,
             "pointer-events": "none",
+          })
+        : undefined,
+      tool === "select"
+        ? h.rect.attrs({
+            x: String(pc.x),
+            y: String(pc.y),
+            width: String(pc.width),
+            height: String(pc.height),
+            rx: "10",
+            fill: "transparent",
           })
         : undefined,
       h.rect.attrs({
@@ -275,10 +412,24 @@ export const renderInteractiveFlowchartCanvas = <Msg>(
     readonly connectFromNodeId: string | undefined;
     readonly hoveredNodeId: string | undefined;
     readonly activeDrag: ActiveCanvasDrag;
+    /** The nodes that can be dragged to a new place. */
+    readonly movableIds: ReadonlySet<string>;
+    /** The nodes that have been. */
+    readonly pinnedIds: ReadonlySet<string>;
+    /** The subgraphs and composite states that can be resized. */
+    readonly resizableIds: ReadonlySet<string>;
+    readonly zoom: number;
   },
   cb: FlowchartCanvasCallbacks<Msg>,
 ) => {
   const t = theme.tokens;
+  const nodeDrag = options.activeDrag._tag === "CuratedNode" ? options.activeDrag : undefined;
+  const groupDrag = options.activeDrag._tag === "GroupResize" ? options.activeDrag : undefined;
+  const sel = options.selection;
+  const openGroup =
+    options.tool === "select" && sel._tag === "FlowCluster" && options.resizableIds.has(sel.clusterId)
+      ? layout.clusters.find((c) => c.cluster.id === sel.clusterId)
+      : undefined;
   const fromNode =
     options.connectFromNodeId !== undefined
       ? layout.nodes.find((n) => n.node.id === options.connectFromNodeId)
@@ -307,7 +458,7 @@ export const renderInteractiveFlowchartCanvas = <Msg>(
           layout.nodes.find((n) => n.node.id === selectedEdge.edge.from),
         );
 
-  return h.div.class("curated-svg-host").children(
+  return h.div.class("curated-svg-host", (nodeDrag !== undefined || groupDrag !== undefined) && "is-moving").children(
     renderFlowchartSvgView(h, {
       model,
       layout,
@@ -340,6 +491,8 @@ export const renderInteractiveFlowchartCanvas = <Msg>(
             pc,
             theme,
             options.selection._tag === "FlowCluster" && options.selection.clusterId === pc.cluster.id,
+            nodeDrag !== undefined && !nodeDrag.settling && nodeDrag.regroup && nodeDrag.dropClusterId === pc.cluster.id,
+            options.tool,
             cb,
           ),
         ),
@@ -359,16 +512,23 @@ export const renderInteractiveFlowchartCanvas = <Msg>(
             h,
             pn,
             theme,
-            options.selection._tag === "FlowNode" && options.selection.nodeId === pn.node.id,
-            options.connectFromNodeId === pn.node.id,
+            (options.selection._tag === "FlowNode" && options.selection.nodeId === pn.node.id) ||
+              nodeDrag?.nodeId === pn.node.id,
+            options.connectFromNodeId === pn.node.id || (nodeDrag?.nodeId === pn.node.id && !nodeDrag.settling),
             dropTargetId === pn.node.id ||
               (options.connectFromNodeId !== undefined &&
                 options.hoveredNodeId === pn.node.id &&
                 options.hoveredNodeId !== options.connectFromNodeId),
             options.tool,
+            options.movableIds.has(pn.node.id),
+            options.pinnedIds.has(pn.node.id) || nodeDrag?.nodeId === pn.node.id,
             cb,
           ),
         ),
+
+        renderDragGuides(h, theme, nodeDrag, layout.nodes.map((n) => ({ id: n.node.id, x: n.x, y: n.y, width: n.width, height: n.height }))),
+
+        openGroup !== undefined ? renderGroupHandles(h, theme, openGroup, options.zoom, groupDrag?.handle) : undefined,
 
         selectedEdge !== undefined && selectedEdgeEnds !== undefined
           ? renderEndpointHandles(h, theme, selectedEdge.edge.index, selectedEdgeEnds, options.activeDrag)
@@ -397,12 +557,14 @@ const renderErEntityHit = <Msg>(
   selected: boolean,
   dropTarget: boolean,
   tool: CanvasTool,
+  movable: boolean,
+  pinned: boolean,
   cb: ErCanvasCallbacks<Msg>,
 ) => {
   const t = theme.tokens;
   return h.g
     .class("ia-curated-hit", selected && "is-selected")
-    .attr("data-curated-entity", pe.entity.id)
+    .attrs({ "data-curated-entity": pe.entity.id, "data-curated-drag": movable ? pe.entity.id : undefined })
     .on("click", () =>
       tool === "arrow" ? cb.onConnectClickEntity(pe.entity.id) : cb.onSelectEntity(pe.entity.id),
     )
@@ -421,6 +583,7 @@ const renderErEntityHit = <Msg>(
             "pointer-events": "none",
           })
         : undefined,
+      pinned ? renderPinMark(h, theme, pe) : undefined,
       h.rect.attrs({
         x: String(pe.x),
         y: String(pe.y),
@@ -441,12 +604,14 @@ const renderErFieldHits = <Msg>(
   pe: PositionedEntity,
   theme: ResolvedTheme,
   selectedField: number | undefined,
+  movable: boolean,
   cb: ErCanvasCallbacks<Msg>,
 ) =>
   pe.fields.map((field, index) =>
     h.g
       .class("ia-curated-hit", selectedField === index && "is-selected")
-      .attr("data-curated-field", `${pe.entity.id}:${index}`)
+      // A press on a row still picks the field; a drag from it moves the whole card.
+      .attrs({ "data-curated-field": `${pe.entity.id}:${index}`, "data-curated-drag": movable ? pe.entity.id : undefined })
       .on("click", () => cb.onSelectField(pe.entity.id, index))
       .children(
         h.rect.attrs({
@@ -538,9 +703,14 @@ export const renderInteractiveErCanvas = <Msg>(
     readonly selection: CanvasSelection;
     readonly connectFromEntityId: string | undefined;
     readonly activeDrag: ActiveCanvasDrag;
+    /** The entities that can be dragged to a new place. */
+    readonly movableIds: ReadonlySet<string>;
+    /** The entities that have been. */
+    readonly pinnedIds: ReadonlySet<string>;
   },
   cb: ErCanvasCallbacks<Msg>,
 ) => {
+  const nodeDrag = options.activeDrag._tag === "CuratedNode" ? options.activeDrag : undefined;
   const dropTargetId =
     options.activeDrag._tag === "CuratedEndpoint" ? options.activeDrag.snapNodeId : undefined;
   const openEntityId =
@@ -567,7 +737,7 @@ export const renderInteractiveErCanvas = <Msg>(
           layout.entities.find((e) => e.entity.id === selectedRelationship.relationship.from.entity),
         );
 
-  return h.div.class("curated-svg-host").children(
+  return h.div.class("curated-svg-host", nodeDrag !== undefined && "is-moving").children(
     renderErSvgView(h, {
       model,
       layout,
@@ -610,13 +780,18 @@ export const renderInteractiveErCanvas = <Msg>(
             h,
             pe,
             theme,
-            (options.selection._tag === "ErEntity" || options.selection._tag === "ErField") &&
-              options.selection.entityId === pe.entity.id,
+            ((options.selection._tag === "ErEntity" || options.selection._tag === "ErField") &&
+              options.selection.entityId === pe.entity.id) ||
+              nodeDrag?.nodeId === pe.entity.id,
             dropTargetId === pe.entity.id || options.connectFromEntityId === pe.entity.id,
             options.tool,
+            options.movableIds.has(pe.entity.id),
+            options.pinnedIds.has(pe.entity.id) || nodeDrag?.nodeId === pe.entity.id,
             cb,
           ),
         ),
+
+        renderDragGuides(h, theme, nodeDrag, layout.entities.map((e) => ({ id: e.entity.id, x: e.x, y: e.y, width: e.width, height: e.height }))),
 
         ...(openEntity !== undefined
           ? renderErFieldHits(
@@ -624,6 +799,7 @@ export const renderInteractiveErCanvas = <Msg>(
               openEntity,
               theme,
               options.selection._tag === "ErField" ? options.selection.fieldIndex : undefined,
+              options.movableIds.has(openEntity.entity.id),
               cb,
             )
           : []),

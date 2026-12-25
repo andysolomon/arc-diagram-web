@@ -176,6 +176,14 @@ export const FitIcon = svgIcon(15, (h) => [
   h.path.attr("d", "M16 21h3a2 2 0 0 0 2-2v-3"),
 ]);
 
+/** Four corners pointing in: the size that just fits what is inside. */
+export const ShrinkIcon = svgIcon(15, (h) => [
+  h.path.attr("d", "M8 3v3a2 2 0 0 1-2 2H3"),
+  h.path.attr("d", "M21 8h-3a2 2 0 0 1-2-2V3"),
+  h.path.attr("d", "M3 16h3a2 2 0 0 1 2 2v3"),
+  h.path.attr("d", "M16 21v-3a2 2 0 0 1 2-2h3"),
+]);
+
 export const BookOpenIcon = svgIcon(15, (h) => [
   h.path.attr("d", "M12 7v14"),
   h.path.attr(
@@ -225,4 +233,21 @@ export const GridIcon = svgIcon(14, (h) => [
 export const LinkIcon = svgIcon(15, (h) => [
   h.path.attr("d", "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"),
   h.path.attr("d", "M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"),
+]);
+
+export const PinIcon = svgIcon(14, (h) => [
+  h.path.attr("d", "M12 17v5"),
+  h.path.attr(
+    "d",
+    "M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z",
+  ),
+]);
+
+/** A small tree of boxes: the automatic layout. */
+export const AutoLayoutIcon = svgIcon(15, (h) => [
+  h.rect.attrs({ x: "9", y: "2", width: "6", height: "6", rx: "1" }),
+  h.rect.attrs({ x: "2", y: "16", width: "6", height: "6", rx: "1" }),
+  h.rect.attrs({ x: "16", y: "16", width: "6", height: "6", rx: "1" }),
+  h.path.attr("d", "M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3"),
+  h.path.attr("d", "M12 12V8"),
 ]);

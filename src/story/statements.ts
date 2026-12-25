@@ -205,7 +205,7 @@ const arcStatement = (line: string): Statement | undefined => {
   if (arc === null) return undefined;
   const word = arc[1]!.toLowerCase();
   const rest = arc[2] ?? "";
-  if (/^(?:node|actor|step|pos)$/.test(word)) {
+  if (/^(?:node|actor|step|pos|pad)$/.test(word)) {
     const target = /^[^\s:]+(?:\s*[-.=]+>+\s*[^\s:]+)?/.exec(rest)?.[0] ?? "";
     return { kind: "directive", ids: target.split(/\s*[-.=]+>+\s*/).filter((x) => x.length > 0), edges: [], directive: `${word} ${target}` };
   }
